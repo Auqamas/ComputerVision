@@ -1997,6 +1997,15 @@ def logout():
     return redirect(url_for("login"))
 
 
+@app.route("/favicon.ico")
+def favicon():
+    """Browsers request /favicon.ico by default; we ship an SVG icon."""
+    icon = BASE_DIR / "static" / "favicon.svg"
+    if not icon.is_file():
+        abort(404)
+    return send_file(icon, mimetype="image/svg+xml")
+
+
 @app.route("/")
 @login_required
 def dashboard():
