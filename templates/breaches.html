@@ -1,0 +1,149 @@
+{% extends "shell.html" %}
+{% block title %}Breaches · Kitchen SOP{% endblock %}
+{% block eyebrow %}Incidents{% endblock %}
+{% block heading %}Breach management{% endblock %}
+{% block content %}
+<section class="stat-row" aria-label="Breach summary">
+    <article class="stat">
+        <span>Showing</span>
+        <strong>{{ counts.total }}</strong>
+        <small>Matched incidents</small>
+    </article>
+    <article class="stat">
+        <span>New</span>
+        <strong class="{{ 'alert-num' if counts.new else '' }}">{{ counts.new }}</strong>
+        <small>Needs review</small>
+    </article>
+    <article class="stat">
+        <span>Acknowledged</span>
+        <strong>{{ counts.acknowledged }}</strong>
+        <small>In progress</small>
+    </article>
+    <article class="stat">
+        <span>Resolved</span>
+        <strong>{{ counts.resolved }}</strong>
+        <small>Kept in history</small>
+    </article>
+</section>
+
+<section class="panel">
+    <div class="panel-head">
+        <div>
+            <h2>Kitchen SOP incidents</h2>
+            <p class="quiet">Filter, review, and update status. Resolving never deletes the record.</p>
+        </div>
+        <a class="btn secondary" href="{{ url_for('breaches_export', **filter_args) }}">Export CSV</a>
+    </div>
+
+    <form class="filter-bar" method="get" action="{{ url_for('breaches_page') }}">
+        <label>
+            Search
+            <input name="q" value="{{ filters.q }}" placeholder="Chef, camera, issue">
+        </label>
+        <label>
+            Status
+            <select name="status">
+                <option value="">All</option>
+                {% for status in statuses %}
+                    <option value="{{ status }}" {% if filters.status == status %}selected{% endif %}>{{ status }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            Type
+            <select name="violation_type">
+                {% for value, label in violation_types %}
+                    <option value="{{ value }}" {% if filters.violation_type == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            Camera
+            <select name="camera_id">
+                <option value="">All cameras</option>
+                {% for cam in cameras %}
+                    <option value="{{ cam.id }}" {% if filters.camera_id == cam.id %}selected{% endif %}>{{ cam.name }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            From
+            <input type="date" name="date_from" value="{{ filters.date_from }}">
+        </label>
+        <label>
+            To
+            <input type="date" name="date_to" value="{{ filters.date_to }}">
+        </label>
+        <div class="form-actions" style="align-items: end;">
+            <button class="btn secondary" type="submit">Apply filters</button>
+            <a class="text-link" href="{{ url_for('breaches_page') }}">Clear</a>
+        </div>
+    </form>
+</section>
+
+<section class="panel">
+    <div class="table-wrap">
+        <table class="incidents">
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>When</th>
+                    <th>Chef</th>
+                    <th>Camera</th>
+                    <th>Type</th>
+                    <th>Issue</th>
+                    <th>Evidence</th>
+                    <th>Status</th>
+                    <th>Update</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% if incidents %}
+                    {% for row in incidents %}
+                        {% set status = row.status or 'NEW' %}
+                        {% set vtype = row.violation_type or '' %}
+                        <tr>
+                            <td>#{{ row.id }}</td>
+                            <td>{{ row.timestamp or '—' }}</td>
+                            <td>{{ row.chef_label or '—' }}</td>
+                            <td>
+                                <strong>{{ row.camera or '—' }}</strong>
+                                <small>{{ row.station or 'Kitchen station' }}</small>
+                            </td>
+                            <td>
+                                <span class="badge">{{ type_labels.get(vtype, vtype or 'general') }}</span>
+                            </td>
+                            <td class="issue-cell">{{ row.issue }}</td>
+                            <td>
+                                {% if row.evidence_path %}
+                                    <a href="{{ url_for('serve_evidence', rel_path=row.evidence_path) }}" target="_blank" rel="noopener">Snapshot</a>
+                                {% else %}
+                                    —
+                                {% endif %}
+                            </td>
+                            <td>
+                                <span class="pill status-{{ status | lower }}">{{ status }}</span>
+                            </td>
+                            <td>
+                                <form class="breach-update" method="post" action="{{ url_for('update_breach_status', alert_id=row.id) }}">
+                                    {% include "csrf.html" %}
+                                    <select name="status" aria-label="Status for incident {{ row.id }}">
+                                        {% for option in statuses %}
+                                            <option value="{{ option }}" {% if status == option %}selected{% endif %}>{{ option }}</option>
+                                        {% endfor %}
+                                    </select>
+                                    <button class="btn secondary" type="submit">Save</button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                {% else %}
+                    <tr>
+                        <td colspan="9" class="empty-cell">No incidents match these filters.</td>
+                    </tr>
+                {% endif %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,222 @@
+{% extends "shell.html" %}
+{% block title %}Camera setup · Kitchen SOP{% endblock %}
+{% block eyebrow %}Camera setup{% endblock %}
+{% block heading %}Kitchen cameras{% endblock %}
+{% block content %}
+<section class="panel discover-panel">
+    <div class="panel-head">
+        <div>
+            <h2>Find cameras automatically</h2>
+            <p class="quiet">Scan this computer for webcams, or search a kitchen recorder for kitchen-line channels.</p>
+        </div>
+        <button class="btn secondary" type="button" id="scan-local">Scan this computer</button>
+    </div>
+    <form class="discover-network" id="network-scan" method="post">
+        {% include "csrf.html" %}
+        <div class="split three">
+            <label>
+                Recorder address
+                <input name="host" placeholder="192.168.1.20" required>
+            </label>
+            <label>
+                Protocol
+                <select name="protocol">
+                    <option value="rtsp">RTSP</option>
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                </select>
+            </label>
+            <label>
+                Port
+                <input name="port" type="number" min="1" max="65535" placeholder="554">
+            </label>
+        </div>
+        <div class="split">
+            <label>
+                Username
+                <input name="username" autocomplete="off" placeholder="admin">
+            </label>
+            <label>
+                Password
+                <input name="password" type="password" autocomplete="new-password" placeholder="Recorder password">
+            </label>
+        </div>
+        <div class="form-actions">
+            <button class="btn secondary" type="submit">Scan kitchen recorder</button>
+            <p class="quiet" id="discover-status" aria-live="polite"></p>
+        </div>
+    </form>
+    <div id="discover-results" class="discover-results" hidden></div>
+</section>
+
+<section class="settings-grid">
+    <form class="panel camera-form" id="camera-form" method="post" action="{{ url_for('save_camera') }}" data-camera-id="{{ draft.camera_id if draft else '' }}">
+        {% include "csrf.html" %}
+        {% set kind = draft.connection_type if draft else 'webcam' %}
+        <div class="panel-head">
+            <h2 id="form-title">{{ "Edit camera" if draft and draft.camera_id else "Add another camera" }}</h2>
+            <button class="text-btn" type="button" id="reset-form">Clear</button>
+        </div>
+        {% if error %}
+            <p class="form-error">{{ error }}</p>
+        {% endif %}
+        <input type="hidden" name="camera_id" value="{{ draft.camera_id if draft else '' }}">
+
+        <div class="split">
+            <label>
+                Name
+                <input name="name" required maxlength="80" value="{{ draft.name if draft else '' }}" placeholder="Fryer cam">
+            </label>
+            <label>
+                Kitchen station
+                <input name="location" list="station-list" maxlength="80" value="{{ draft.location if draft else '' }}" placeholder="Prep station">
+            </label>
+        </div>
+        <datalist id="station-list">
+            {% for station in stations %}
+                <option value="{{ station }}"></option>
+            {% endfor %}
+        </datalist>
+
+        {% if g.user.role == 'admin' %}
+            <label>
+                Account
+                <select name="owner_id">
+                    {% for user in users %}
+                        <option value="{{ user.id }}" {% if draft and draft.owner_id|string == user.id|string %}selected{% elif not draft and user.id == g.user.id %}selected{% endif %}>
+                            {{ user.display_name or user.username }} ({{ user.username }})
+                        </option>
+                    {% endfor %}
+                </select>
+            </label>
+        {% endif %}
+
+        <fieldset class="choice-row">
+            <legend>How should we open it?</legend>
+            <label class="choice">
+                <input type="radio" name="connection_type" value="webcam" {% if kind == 'webcam' %}checked{% endif %}>
+                <span><strong>This computer</strong><small>Built-in or USB webcam</small></span>
+            </label>
+            <label class="choice">
+                <input type="radio" name="connection_type" value="url" {% if kind == 'url' %}checked{% endif %}>
+                <span><strong>Stream link</strong><small>Full RTSP or HTTP address</small></span>
+            </label>
+            <label class="choice">
+                <input type="radio" name="connection_type" value="ip" {% if kind == 'ip' %}checked{% endif %}>
+                <span><strong>IP / NVR camera</strong><small>Address, port, username</small></span>
+            </label>
+        </fieldset>
+
+        <div data-for="webcam">
+            <label>
+                Device number
+                <input name="device_index" type="number" min="0" max="10" value="{{ draft.device_index if draft and draft.device_index is not none else 0 }}">
+            </label>
+            <p class="field-help">0 is usually the built-in camera. Use Scan this computer if you are unsure.</p>
+        </div>
+
+        <div data-for="url">
+            <label>
+                Stream link
+                <input name="stream_url" value="{{ draft.stream_url if draft else '' }}" placeholder="rtsp://user:password@192.168.1.20:554/stream1">
+            </label>
+            <p class="field-help">Paste the whole address, including username and password when needed.</p>
+        </div>
+
+        <div data-for="ip">
+            <div class="split three">
+                <label>
+                    Protocol
+                    <select name="protocol">
+                        {% for protocol in ['rtsp', 'http', 'https'] %}
+                            <option value="{{ protocol }}" {% if draft and draft.protocol == protocol %}selected{% elif not draft and protocol == 'rtsp' %}selected{% endif %}>{{ protocol | upper }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label>
+                    Address
+                    <input name="host" value="{{ draft.host if draft else '' }}" placeholder="192.168.1.20">
+                </label>
+                <label>
+                    Port
+                    <input name="port" type="number" min="1" max="65535" value="{{ draft.port if draft and draft.port is not none else '' }}" placeholder="554">
+                </label>
+            </div>
+            <div class="split">
+                <label>
+                    Username
+                    <input name="username" autocomplete="off" value="{{ draft.username if draft else '' }}" placeholder="admin">
+                </label>
+                <label>
+                    Password
+                    <input name="password" type="password" autocomplete="new-password" value="{{ draft.password if draft else '' }}" placeholder="{{ 'Saved password stays if this is blank' if draft and draft.camera_id else 'Camera password' }}">
+                </label>
+            </div>
+            <label class="check-line">
+                <input type="checkbox" name="clear_password" {% if draft and draft.clear_password %}checked{% endif %}>
+                Remove the saved password
+            </label>
+            <label>
+                Stream path
+                <input name="stream_path" value="{{ draft.stream_path if draft else '' }}" placeholder="/Streaming/Channels/101">
+            </label>
+            <p class="field-help">RTSP is often port 554. Or use Scan kitchen recorder to find channels for you.</p>
+        </div>
+
+        <details class="help">
+            <summary>Kitchen tip</summary>
+            <ul>
+                <li>Put one camera on prep, one on the cook line, and one on packaging when you can.</li>
+                <li>The app opens cameras from this computer, so the address must be reachable here.</li>
+                <li>You can remove any single camera later without touching the others.</li>
+            </ul>
+        </details>
+
+        <label class="check-line">
+            <input type="checkbox" name="enabled" {% if not draft or draft.enabled %}checked{% endif %}>
+            Watch this camera on the live floor
+        </label>
+
+        <div class="form-actions">
+            <button class="btn primary" type="submit" id="save-camera">{{ "Save changes" if draft and draft.camera_id else "Add camera" }}</button>
+            <button class="btn secondary" type="button" id="test-camera">Check connection</button>
+        </div>
+        <p class="test-result" id="test-result" aria-live="polite"></p>
+    </form>
+
+    <section class="panel camera-list">
+        <div class="panel-head">
+            <h2>Attached cameras</h2>
+            <span class="quiet">{{ cameras | length }} total</span>
+        </div>
+        {% if cameras %}
+            <ul class="attached">
+                {% for cam in cameras %}
+                    <li>
+                        <div>
+                            <h3>{{ cam.name }}</h3>
+                            <p>{{ cam.location or "No station" }} · {{ cam.label }}{% if g.user.role == 'admin' %} · {{ cam.owner_display }}{% endif %}</p>
+                            <code>{{ cam.preview }}</code>
+                        </div>
+                        <div class="row-actions">
+                            <form method="post" action="{{ url_for('toggle_camera', camera_id=cam.id) }}">
+                                {% include "csrf.html" %}
+                                <button class="pill {{ 'off' if not cam.enabled else '' }}" type="submit">{{ "Off" if not cam.enabled else "On" }}</button>
+                            </form>
+                            <button class="text-btn" type="button" data-edit="{{ cam.id }}">Edit</button>
+                            <form method="post" action="{{ url_for('delete_camera', camera_id=cam.id) }}" onsubmit="return confirm('Remove {{ cam.name }} only? Other cameras stay.');">
+                                {% include "csrf.html" %}
+                                <button class="text-btn danger" type="submit">Remove</button>
+                            </form>
+                        </div>
+                    </li>
+                {% endfor %}
+            </ul>
+        {% else %}
+            <p class="quiet pad">No cameras yet. Scan this computer or add one by hand.</p>
+        {% endif %}
+    </section>
+</section>
+
+<script id="camera-data" type="application/json">{{ cameras | tojson }}</script>
+{% endblock %}

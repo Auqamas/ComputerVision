@@ -1,0 +1,89 @@
+{% extends "shell.html" %}
+{% block title %}Account · Kitchen SOP{% endblock %}
+{% block eyebrow %}Account{% endblock %}
+{% block heading %}People and password{% endblock %}
+{% block content %}
+<section class="account-grid">
+    <form class="panel" method="post" action="{{ url_for('change_password') }}">
+        {% include "csrf.html" %}
+        <h2>Your password</h2>
+        <p class="quiet">Change the password used to open the kitchen floor.</p>
+        <label>
+            Current password
+            <input name="current_password" type="password" autocomplete="current-password" required>
+        </label>
+        <label>
+            New password
+            <input name="new_password" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <label>
+            Confirm new password
+            <input name="confirm_password" type="password" autocomplete="new-password" minlength="6" required>
+        </label>
+        <button class="btn secondary" type="submit">Update password</button>
+    </form>
+
+    {% if g.user.role == 'admin' %}
+        <div class="panel">
+            <h2>Kitchen people</h2>
+            <p class="quiet">Each person only sees the cameras attached to their login.</p>
+            <form method="post" action="{{ url_for('save_user') }}" class="people-form">
+                {% include "csrf.html" %}
+                <label>
+                    Name
+                    <input name="display_name" maxlength="80" placeholder="Line cook">
+                </label>
+                <label>
+                    Username
+                    <input name="username" maxlength="32" required placeholder="cook">
+                </label>
+                <label>
+                    Password
+                    <input name="password" type="password" minlength="6" required>
+                </label>
+                <label>
+                    Role
+                    <select name="role">
+                        <option value="operator">Operator</option>
+                        <option value="admin">Admin</option>
+                    </select>
+                </label>
+                <button class="btn secondary" type="submit">Add person</button>
+            </form>
+            <ul class="people">
+                {% for user in users %}
+                    <li>
+                        <div>
+                            <strong>{{ user.display_name or user.username }}</strong>
+                            <small>
+                                {{ user.username }} · {{ user.role }}
+                                · {{ user.camera_count }} camera{{ '' if user.camera_count == 1 else 's' }}
+                                · {{ 'active' if user.is_active else 'deactivated' }}
+                            </small>
+                        </div>
+                        {% if user.id != g.user.id %}
+                            <div class="people-actions">
+                                <form method="post" action="{{ url_for('toggle_user', user_id=user.id) }}">
+                                    {% include "csrf.html" %}
+                                    <button class="text-btn" type="submit">
+                                        {{ 'Deactivate' if user.is_active else 'Activate' }}
+                                    </button>
+                                </form>
+                                <form method="post" action="{{ url_for('delete_user', user_id=user.id) }}" onsubmit="return confirm('Remove {{ user.username }}? Their cameras must already be gone.');">
+                                    {% include "csrf.html" %}
+                                    <button class="text-btn danger" type="submit">Remove</button>
+                                </form>
+                            </div>
+                        {% endif %}
+                    </li>
+                {% endfor %}
+            </ul>
+        </div>
+    {% else %}
+        <section class="panel">
+            <h2>Your login</h2>
+            <p class="quiet">Ask an administrator if you need another camera or a new kitchen account.</p>
+        </section>
+    {% endif %}
+</section>
+{% endblock %}

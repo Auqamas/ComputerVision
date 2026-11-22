@@ -1,0 +1,131 @@
+{% extends "shell.html" %}
+{% block title %}Analytics · Kitchen SOP{% endblock %}
+{% block eyebrow %}Insights{% endblock %}
+{% block heading %}Compliance analytics{% endblock %}
+{% block content %}
+<section class="stat-row" aria-label="Analytics summary">
+    <article class="stat">
+        <span>Last 7 days</span>
+        <strong>{{ data.weekly_total }}</strong>
+        <small>Breaches</small>
+    </article>
+    <article class="stat">
+        <span>All logged</span>
+        <strong>{{ data.monthly_total }}</strong>
+        <small>In your scope</small>
+    </article>
+    <article class="stat">
+        <span>Open incidents</span>
+        <strong class="{{ 'alert-num' if data.open_count else '' }}">{{ data.open_count }}</strong>
+        <small>Not resolved</small>
+    </article>
+</section>
+
+<section class="analytics-grid">
+    <article class="panel">
+        <h2>Daily breaches</h2>
+        <p class="quiet">Last {{ data.daily | length }} days with activity in the selected history window.</p>
+        <div class="bars">
+            {% for row in data.daily %}
+                <div class="bar-row">
+                    <span>{{ row.day }}</span>
+                    <div class="bar-track"><i style="width: {{ (row.n / data.max_daily * 100) | round }}%"></i></div>
+                    <strong>{{ row.n }}</strong>
+                </div>
+            {% else %}
+                <p class="quiet">No breach history yet.</p>
+            {% endfor %}
+        </div>
+    </article>
+
+    <article class="panel">
+        <h2>Compliance proxy over time</h2>
+        <p class="quiet">Derived from daily breach volume (100% when a day has zero breaches).</p>
+        <div class="bars">
+            {% for row in data.compliance_series %}
+                <div class="bar-row">
+                    <span>{{ row.day }}</span>
+                    <div class="bar-track accent"><i style="width: {{ row.pct }}%"></i></div>
+                    <strong>{{ row.pct }}%</strong>
+                </div>
+            {% else %}
+                <p class="quiet">No series yet.</p>
+            {% endfor %}
+        </div>
+    </article>
+
+    <article class="panel">
+        <h2>By violation type</h2>
+        <ul class="people">
+            {% for row in data.by_type %}
+                <li>
+                    <div>
+                        <strong>{{ row.kind }}</strong>
+                        <small>{{ row.n }} incidents</small>
+                    </div>
+                </li>
+            {% else %}
+                <li><div class="quiet">No typed incidents yet.</div></li>
+            {% endfor %}
+        </ul>
+    </article>
+
+    <article class="panel">
+        <h2>By kitchen station</h2>
+        <div class="bars">
+            {% for row in data.by_station %}
+                <div class="bar-row">
+                    <span>{{ row.station }}</span>
+                    <div class="bar-track"><i style="width: {{ (row.n / data.max_station * 100) | round }}%"></i></div>
+                    <strong>{{ row.n }}</strong>
+                </div>
+            {% else %}
+                <p class="quiet">No station data yet.</p>
+            {% endfor %}
+        </div>
+    </article>
+
+    <article class="panel">
+        <h2>Camera-wise</h2>
+        <ul class="people">
+            {% for row in data.by_camera %}
+                <li>
+                    <div>
+                        <strong>{{ row.camera }}</strong>
+                        <small>{{ row.n }} incidents</small>
+                    </div>
+                </li>
+            {% else %}
+                <li><div class="quiet">No camera incidents yet.</div></li>
+            {% endfor %}
+        </ul>
+    </article>
+
+    <article class="panel">
+        <h2>Peak hours</h2>
+        <p class="quiet">Hour-of-day distribution from stored timestamps.</p>
+        <div class="hour-grid">
+            {% for row in data.peak_hours %}
+                <div class="hour-cell" title="{{ '%02d'|format(row.hour) }}:00 · {{ row.n }}">
+                    <i style="height: {{ (row.n / data.max_hour * 100) | round }}%"></i>
+                    <span>{{ row.hour }}</span>
+                </div>
+            {% endfor %}
+        </div>
+    </article>
+</section>
+
+<section class="panel">
+    <div class="panel-head">
+        <h2>Model capabilities</h2>
+        <a href="{{ url_for('breaches_export') }}">Export CSV</a>
+    </div>
+    <div class="station-chips">
+        {% for key, meta in ppe_capabilities.items() %}
+            <span class="chip {% if not meta.supported %}chip-muted{% endif %}">
+                {{ meta.label }} · {{ 'supported' if meta.supported else 'not configured' }}
+            </span>
+        {% endfor %}
+    </div>
+</section>
+{% endblock %}

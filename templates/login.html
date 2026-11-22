@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Sign in · Kitchen SOP{% endblock %}
+{% block body %}
+<main class="login-screen" id="content">
+    <section class="login-hero">
+        <p class="eyebrow light">Kitchen SOP</p>
+        <h1>Watch the kitchen line under the right login.</h1>
+        <p class="lede">Sign in to see prep, cook line, and packaging cameras on your account. Kitchen caps and gloves are checked on every person in view.</p>
+        <ul class="hero-points">
+            <li>Each person only sees the cameras attached to them.</li>
+            <li>Scan this computer or a kitchen recorder to add several cameras at once.</li>
+            <li>Remove any single camera without affecting the rest.</li>
+        </ul>
+    </section>
+    <section class="login-panel">
+        <form class="login-card" method="post" action="{{ url_for('login') }}">
+            {% include "csrf.html" %}
+            <h2>Sign in</h2>
+            <p class="quiet">Use the kitchen account an administrator gave you.</p>
+            {% if error %}
+                <p class="form-error">{{ error }}</p>
+            {% endif %}
+            <label>
+                Username
+                <input name="username" autocomplete="username" required value="{{ username or '' }}">
+            </label>
+            <label>
+                Password
+                <span class="password-row">
+                    <input name="password" type="password" autocomplete="current-password" required>
+                    <button class="text-btn" type="button" data-toggle-password>Show</button>
+                </span>
+            </label>
+            <button class="btn primary" type="submit">Enter the kitchen floor</button>
+            {% if show_default_login %}
+                <p class="credential-note">
+                    First sign-in is <strong>admin</strong> / <strong>Admin@1234</strong>.
+                    Change that password after you are in.
+                </p>
+            {% endif %}
+        </form>
+    </section>
+</main>
+{% endblock %}

@@ -1,0 +1,111 @@
+{% extends "shell.html" %}
+{% block title %}Live cameras · Kitchen SOP{% endblock %}
+{% block eyebrow %}Monitoring{% endblock %}
+{% block heading %}Live cameras{% endblock %}
+{% block content %}
+<section class="panel" style="margin-bottom: 16px;">
+    <div class="panel-head">
+        <div>
+            <h2>How do you want to watch?</h2>
+            <p class="quiet">Use the buttons and filters below. Your layout choice stays while you browse this page.</p>
+        </div>
+        <a class="btn secondary" href="{{ url_for('cameras_page') }}">Camera setup</a>
+    </div>
+
+    <div class="monitor-toolbar" role="group" aria-label="Quick views">
+        <button type="button" class="btn secondary active-view" data-view-preset="all">View all cameras</button>
+        <button type="button" class="btn secondary" data-view-preset="enabled">Enabled only</button>
+        <button type="button" class="btn secondary" data-view-preset="online">Online only</button>
+        <button type="button" class="btn secondary" data-view-preset="offline">Offline / waiting</button>
+        <button type="button" class="btn secondary" data-view-preset="paused">Detection paused</button>
+    </div>
+
+    <div class="monitor-filters" id="monitor-filters">
+        <label>
+            Station
+            <select id="filter-station">
+                <option value="">All stations</option>
+                {% for station in stations %}
+                    <option value="{{ station }}">{{ station }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            Connection
+            <select id="filter-type">
+                <option value="">All types</option>
+                <option value="webcam">Webcam</option>
+                <option value="url">Stream link</option>
+                <option value="ip">IP / RTSP</option>
+            </select>
+        </label>
+        <label>
+            Layout
+            <select id="filter-layout">
+                <option value="2">2 columns</option>
+                <option value="1">1 large</option>
+                <option value="3" selected>3 columns</option>
+                <option value="4">4 columns</option>
+            </select>
+        </label>
+        <label>
+            Search
+            <input id="filter-search" type="search" placeholder="Name or station">
+        </label>
+        <label class="check-line">
+            <input id="filter-show-disabled" type="checkbox" checked>
+            Include turned-off cameras
+        </label>
+    </div>
+</section>
+
+{% if cameras %}
+    <p class="quiet" id="monitor-count" style="margin-bottom: 12px;"></p>
+    <section class="monitor-grid cols-3" id="monitor-grid" aria-label="Camera wall">
+        {% for cam in cameras %}
+            <article
+                class="cam-card monitor-card"
+                data-name="{{ cam.name | lower }}"
+                data-station="{{ (cam.location or '') | lower }}"
+                data-type="{{ cam.connection_type }}"
+                data-enabled="{{ '1' if cam.enabled else '0' }}"
+                data-health="{{ (cam.health_status or 'UNKNOWN') | lower }}"
+                data-paused="{{ '1' if cam.detection_paused else '0' }}"
+            >
+                <header>
+                    <div>
+                        <h2>{{ cam.name }}</h2>
+                        <p>{{ cam.location or "Kitchen station" }}{% if g.user.role == 'admin' %} · {{ cam.owner_display }}{% endif %}</p>
+                    </div>
+                    <span class="pill">{{ cam.label }}</span>
+                </header>
+                <a class="stage" href="{{ url_for('camera_detail', camera_id=cam.id) }}">
+                    {% if cam.enabled %}
+                        <img src="{{ url_for('stream', camera_id=cam.id) }}" alt="Live view of {{ cam.name }}" loading="lazy">
+                        <span class="live health-{{ (cam.health_status or 'UNKNOWN') | lower }}"><i></i> {{ cam.health_status or 'CONNECTING' }}</span>
+                    {% else %}
+                        <div class="stage-off">This camera is turned off</div>
+                    {% endif %}
+                </a>
+                <footer>
+                    <div>
+                        <code>{{ cam.preview }}</code>
+                        <div class="monitor-meta">
+                            <span class="pill">{{ "Enabled" if cam.enabled else "Disabled" }}</span>
+                            <span class="pill">{{ "Detection paused" if cam.detection_paused else "Detecting" }}</span>
+                        </div>
+                    </div>
+                    <a href="{{ url_for('camera_detail', camera_id=cam.id) }}">Open</a>
+                </footer>
+            </article>
+        {% endfor %}
+    </section>
+    <p class="monitor-empty" id="monitor-empty" hidden>No cameras match these filters. Try View all cameras.</p>
+{% else %}
+    <section class="empty">
+        <h2>No cameras to watch yet</h2>
+        <p>Add a webcam or kitchen IP camera first, then come back to this wall.</p>
+        <a class="btn primary" href="{{ url_for('cameras_page') }}">Open camera setup</a>
+    </section>
+{% endif %}
+{% endblock %}

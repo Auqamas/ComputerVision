@@ -1,0 +1,134 @@
+{% extends "shell.html" %}
+{% block title %}Kitchen floor · SOP Compliance{% endblock %}
+{% block eyebrow %}{{ greeting }}{% endblock %}
+{% block heading %}Kitchen floor{% endblock %}
+{% block content %}
+{% if not vision_ready %}
+    <p class="banner warn">Detection models did not load. Video still plays, but Net Cap and glove checks are paused.</p>
+{% endif %}
+
+<section class="sop-strip" aria-label="Kitchen SOP rules">
+    <article>
+        <strong>Each chef</strong>
+        <span>Tracked with a stable Chef ID and independent PPE status</span>
+    </article>
+    <article>
+        <strong>Net Cap</strong>
+        <span>{% if ppe_capabilities.net_cap.supported %}Supported now (Hairnet){% else %}Not configured{% endif %}</span>
+    </article>
+    <article>
+        <strong>Gloves</strong>
+        <span>{% if ppe_capabilities.glove.supported %}Supported now — required on the line{% else %}Not configured{% endif %}</span>
+    </article>
+</section>
+
+<section class="stat-row" aria-label="Summary">
+    <article class="stat">
+        <span>Total cameras</span>
+        <strong>{{ stats.total_cameras }}</strong>
+        <small>On this login</small>
+    </article>
+    <article class="stat">
+        <span>Online</span>
+        <strong>{{ stats.online_cameras }}</strong>
+        <small>Receiving frames</small>
+    </article>
+    <article class="stat">
+        <span>Offline / waiting</span>
+        <strong>{{ stats.offline_cameras }}</strong>
+        <small>Enabled but not ONLINE</small>
+    </article>
+    <article class="stat">
+        <span>Active violations</span>
+        <strong class="{{ 'alert-num' if stats.active_violations else '' }}">{{ stats.active_violations }}</strong>
+        <small>Not yet resolved</small>
+    </article>
+    <article class="stat">
+        <span>Breaches today</span>
+        <strong class="{{ 'alert-num' if stats.breaches_today else '' }}">{{ stats.breaches_today }}</strong>
+        <small>Logged incidents</small>
+    </article>
+    <article class="stat">
+        <span>Compliance</span>
+        <strong>{{ stats.compliance_pct }}%</strong>
+        <small>Derived from today’s breaches</small>
+    </article>
+</section>
+
+<section class="station-overview panel" aria-label="Kitchen stations">
+    <div class="panel-head">
+        <h2>Kitchen stations</h2>
+        <a href="{{ url_for('cameras_page') }}">Manage cameras</a>
+    </div>
+    <div class="station-chips">
+        {% for station in stations %}
+            {% set count = cameras | selectattr('location', 'equalto', station) | list | length %}
+            <span class="chip">{{ station }} · {{ count }}</span>
+        {% endfor %}
+    </div>
+</section>
+
+<section class="panel" aria-label="Live camera wall">
+    <div class="panel-head">
+        <div>
+            <h2>Live camera wall</h2>
+            <p class="quiet">Open the dedicated monitor to view all cameras with layout and station filters.</p>
+        </div>
+        <a class="btn primary" href="{{ url_for('monitor_page') }}">View all cameras</a>
+    </div>
+    {% if cameras %}
+        <div class="camera-grid" style="margin-top: 14px;">
+            {% for cam in cameras[:2] %}
+                <article class="cam-card">
+                    <header>
+                        <div>
+                            <h2>{{ cam.name }}</h2>
+                            <p>{{ cam.location or "Kitchen station" }}</p>
+                        </div>
+                        <span class="pill">{{ cam.label }}</span>
+                    </header>
+                    <a class="stage" href="{{ url_for('camera_detail', camera_id=cam.id) }}">
+                        {% if cam.enabled %}
+                            <img src="{{ url_for('stream', camera_id=cam.id) }}" alt="Live view of {{ cam.name }}">
+                            <span class="live health-{{ (cam.health_status or 'UNKNOWN') | lower }}"><i></i> {{ cam.health_status or 'CONNECTING' }}</span>
+                        {% else %}
+                            <div class="stage-off">This camera is turned off</div>
+                        {% endif %}
+                    </a>
+                    <footer>
+                        <code>{{ cam.preview }}</code>
+                        <a href="{{ url_for('monitor_page') }}">Monitor</a>
+                    </footer>
+                </article>
+            {% endfor %}
+        </div>
+    {% else %}
+        <div class="empty" style="margin-top: 12px; box-shadow: none;">
+            <h2>No kitchen cameras yet</h2>
+            <p>Scan this computer for webcams, or attach an IP camera / kitchen recorder.</p>
+            <a class="btn primary" href="{{ url_for('cameras_page') }}">Open camera setup</a>
+        </div>
+    {% endif %}
+</section>
+
+<section class="panel" aria-labelledby="alerts-heading" data-alerts>
+    <div class="panel-head">
+        <h2 id="alerts-heading">Recent kitchen SOP breaches</h2>
+        <a href="{{ url_for('breaches_page') }}">Open breach desk</a>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Breach</th>
+                    <th>Camera</th>
+                </tr>
+            </thead>
+            <tbody id="alert-rows">
+                {% include "alert_rows.html" %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

@@ -1,0 +1,11 @@
+{% for alert in alerts %}
+    <tr>
+        <td>{{ alert.timestamp }}</td>
+        <td><span class="badge">{{ alert.issue }}</span></td>
+        <td>{{ alert.camera }}</td>
+    </tr>
+{% else %}
+    <tr>
+        <td colspan="3" class="empty-cell">No breaches logged yet.</td>
+    </tr>
+{% endfor %}

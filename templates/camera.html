@@ -1,0 +1,97 @@
+{% extends "shell.html" %}
+{% block title %}{{ cam.name }} · Kitchen SOP{% endblock %}
+{% block eyebrow %}Kitchen station{% endblock %}
+{% block heading %}{{ cam.name }}{% endblock %}
+{% block content %}
+<div class="detail-layout">
+    <section class="panel video-panel">
+        <div class="stage large" id="camera-stage">
+            {% if cam.enabled %}
+                <img src="{{ url_for('stream', camera_id=cam.id) }}" alt="Live view of {{ cam.name }}">
+                <span class="live health-{{ (cam.health_status or 'UNKNOWN') | lower }}"><i></i> {{ cam.health_status or 'CONNECTING' }}</span>
+            {% else %}
+                <div class="stage-off">This camera is turned off</div>
+            {% endif %}
+        </div>
+        <div class="form-actions">
+            <button class="btn secondary" type="button" id="fullscreen-cam">Full screen</button>
+            <form method="post" action="{{ url_for('toggle_detection', camera_id=cam.id) }}">
+                {% include "csrf.html" %}
+                <button class="btn secondary" type="submit">
+                    {{ 'Resume detection' if cam.detection_paused else 'Pause detection' }}
+                </button>
+            </form>
+            <form method="post" action="{{ url_for('toggle_camera', camera_id=cam.id) }}">
+                {% include "csrf.html" %}
+                <button class="btn secondary" type="submit">
+                    {{ 'Enable camera' if not cam.enabled else 'Disable camera' }}
+                </button>
+            </form>
+        </div>
+        <ul class="legend">
+            <li><i class="swatch breach"></i> VIOLATION — missing Net Cap or gloves</li>
+            <li><i class="swatch ok"></i> COMPLIANT — Net Cap + gloves confirmed</li>
+            <li><i class="swatch hairnet"></i> Net Cap (Hairnet) — only head cover class in current model</li>
+            <li><i class="swatch glove"></i> Gloves on that person</li>
+        </ul>
+    </section>
+    <aside class="panel facts">
+        <h2>Connection</h2>
+        <dl>
+            <div>
+                <dt>Station</dt>
+                <dd>{{ cam.location or "Not set" }}</dd>
+            </div>
+            <div>
+                <dt>Type</dt>
+                <dd>{{ cam.label }}</dd>
+            </div>
+            <div>
+                <dt>Address</dt>
+                <dd><code>{{ cam.preview }}</code></dd>
+            </div>
+            {% if g.user.role == 'admin' %}
+            <div>
+                <dt>Account</dt>
+                <dd>{{ cam.owner_display }}</dd>
+            </div>
+            {% endif %}
+            <div>
+                <dt>Camera</dt>
+                <dd>{{ "Enabled" if cam.enabled else "Disabled" }}</dd>
+            </div>
+            <div>
+                <dt>Health</dt>
+                <dd>{{ cam.health_status or "UNKNOWN" }}{% if cam.health_message %} · {{ cam.health_message }}{% endif %}</dd>
+            </div>
+            <div>
+                <dt>Detection</dt>
+                <dd>{{ "Paused" if cam.detection_paused else "Running" }}</dd>
+            </div>
+        </dl>
+        <a class="btn secondary" href="{{ url_for('cameras_page', edit=cam.id) }}">Edit in camera setup</a>
+        <a class="text-link" href="{{ url_for('dashboard') }}">Back to the floor</a>
+        <a class="text-link" href="{{ url_for('breaches_page', camera_id=cam.id) }}">Breaches from this camera</a>
+    </aside>
+</div>
+
+<section class="panel" data-alerts data-camera-id="{{ cam.id }}">
+    <div class="panel-head">
+        <h2>Breaches from this station</h2>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Time</th>
+                    <th>Breach</th>
+                    <th>Camera</th>
+                </tr>
+            </thead>
+            <tbody id="alert-rows">
+                {% include "alert_rows.html" %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

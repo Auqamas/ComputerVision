@@ -1,0 +1,107 @@
+{% extends "shell.html" %}
+{% block title %}SOP rules · Kitchen SOP{% endblock %}
+{% block eyebrow %}Admin{% endblock %}
+{% block heading %}SOP rule configuration{% endblock %}
+{% block content %}
+<section class="sop-hero">
+    <h2>Kitchen line policy</h2>
+    <p class="quiet">
+        Set what every chef must wear and how picky the detector should be.
+        Live enforcement only follows classes the current PPE model can see.
+    </p>
+</section>
+
+<form method="post">
+    {% include "csrf.html" %}
+    <div class="sop-layout">
+        <section class="panel">
+            <h2>Required PPE</h2>
+            <p class="quiet">Toggle what the kitchen expects on every monitored station.</p>
+
+            <div class="sop-rule-grid">
+                <label class="sop-rule-card">
+                    <input type="checkbox" name="require_net_cap" value="1" {% if rules.require_net_cap %}checked{% endif %} {% if not ppe_capabilities.net_cap.supported %}disabled{% endif %}>
+                    <span>
+                        <strong>Net Cap</strong>
+                        <small>Hairnet class from the current weights.</small>
+                        {% if ppe_capabilities.net_cap.supported %}
+                            <span class="sop-badge ok">Supported · {{ 'enabled' if rules.require_net_cap else 'disabled' }}</span>
+                        {% else %}
+                            <span class="sop-badge off">Not supported</span>
+                        {% endif %}
+                    </span>
+                </label>
+
+                <label class="sop-rule-card">
+                    <input type="checkbox" name="require_gloves" value="1" {% if rules.require_gloves %}checked{% endif %} {% if not ppe_capabilities.glove.supported %}disabled{% endif %}>
+                    <span>
+                        <strong>Gloves</strong>
+                        <small>Required on the cook and prep line.</small>
+                        {% if ppe_capabilities.glove.supported %}
+                            <span class="sop-badge ok">Supported · {{ 'enabled' if rules.require_gloves else 'disabled' }}</span>
+                        {% else %}
+                            <span class="sop-badge off">Not supported</span>
+                        {% endif %}
+                    </span>
+                </label>
+
+                <label class="sop-rule-card">
+                    <input type="checkbox" name="require_apron" value="1" {% if rules.require_apron %}checked{% endif %}>
+                    <span>
+                        <strong>Apron</strong>
+                        <small>Policy preference only — not detected yet.</small>
+                        <span class="sop-badge warn">Not configured for detection</span>
+                    </span>
+                </label>
+
+                <label class="sop-rule-card">
+                    <input type="checkbox" name="require_face_mask" value="1" {% if rules.require_face_mask %}checked{% endif %}>
+                    <span>
+                        <strong>Face mask</strong>
+                        <small>Policy preference only — not detected yet.</small>
+                        <span class="sop-badge warn">Not configured for detection</span>
+                    </span>
+                </label>
+            </div>
+
+            <h2 style="margin-top: 22px;">Detection timing</h2>
+            <p class="quiet">Higher confirmation frames mean fewer false alarms; recovery frames control how fast a chef returns to compliant.</p>
+            <div class="sop-thresholds">
+                <label>
+                    Violation confirmation frames
+                    <input type="number" name="violation_confirm_frames" min="2" max="30" value="{{ rules.violation_confirm_frames or 6 }}">
+                </label>
+                <label>
+                    Recovery frames
+                    <input type="number" name="recovery_frames" min="1" max="20" value="{{ rules.recovery_frames or 3 }}">
+                </label>
+                <label>
+                    Minimum person confidence
+                    <input type="number" step="0.01" min="0.1" max="0.95" name="min_person_conf" value="{{ '%.2f'|format(rules.min_person_conf or 0.58) }}">
+                </label>
+                <label>
+                    Minimum PPE confidence
+                    <input type="number" step="0.01" min="0.1" max="0.95" name="min_ppe_conf" value="{{ '%.2f'|format(rules.min_ppe_conf or 0.38) }}">
+                </label>
+            </div>
+
+            <div class="sop-actions">
+                <button class="btn primary" type="submit">Save SOP rules</button>
+                <a class="btn secondary" href="{{ url_for('monitor_page') }}">Open live cameras</a>
+            </div>
+        </section>
+
+        <aside class="sop-side-card">
+            <h3>What the model can do</h3>
+            <ul>
+                <li><strong>Net Cap</strong> — Hairnet detections only</li>
+                <li><strong>Gloves</strong> — Glove detections only</li>
+                <li>Chef Cap, Bouffant, Apron, Mask — not in current weights</li>
+            </ul>
+            <p class="quiet" style="margin-top: 14px;">
+                Saving updates the live thresholds for this running app. Unsupported PPE stays visible here as policy notes, never as fake detections.
+            </p>
+        </aside>
+    </div>
+</form>
+{% endblock %}
