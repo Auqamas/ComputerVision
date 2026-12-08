@@ -345,7 +345,7 @@ input:focus, select:focus {
 
 .sop-strip {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 12px;
     margin-bottom: 18px;
 }
@@ -498,8 +498,81 @@ th { color: var(--ink-soft); font-weight: 600; border-top: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 12px 16px; list-style: none; padding: 0; margin: 0; color: var(--ink-soft); font-size: 0.88rem; }
 .swatch.breach { background: #b8432a; }
 .swatch.ok { background: #1f6b45; }
-.swatch.hairnet { background: #6d8f4e; }
-.swatch.glove { background: #2f628c; }
+/* Same colours as the gear boxes drawn on the video (PPE_ITEMS in ppe_registry.py). */
+.swatch.ppe-net-cap { background: #6d8f4e; }
+.swatch.ppe-gloves { background: #2f628c; }
+.swatch.ppe-apron { background: #966096; }
+.swatch.ppe-face-mask { background: #3476a8; }
+
+/* Live detection strip under each camera: icon and count chips fed by /api/cameras/<id>/live. */
+.live-strip { display: grid; gap: 10px; padding: 12px 0 4px; }
+.live-strip.compact { padding: 10px 14px 0; }
+.live-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: #f1ebe4;
+    color: var(--ink);
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 1;
+    border: 1px solid transparent;
+}
+.live-icon {
+    display: inline-flex;
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+}
+.live-icon svg {
+    width: 16px;
+    height: 16px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.live-chip .live-count::before { content: ": ("; font-weight: 500; color: var(--ink-soft); }
+.live-chip .live-count::after { content: ")"; font-weight: 500; color: var(--ink-soft); }
+.live-chip .live-label { font-size: 0.8rem; font-weight: 500; color: var(--ink-soft); }
+.live-chip.note .live-label { font-size: 0.86rem; font-weight: 600; color: inherit; }
+.live-strip.compact .live-chip { padding: 4px 9px; font-size: 0.86rem; }
+.live-strip.compact .live-icon,
+.live-strip.compact .live-icon svg { width: 14px; height: 14px; }
+.live-strip.compact .live-label { display: none; }
+.live-strip.compact .live-chip.note .live-label { display: inline; }
+.live-chip.good { background: #e4f5ea; color: #166534; border-color: #bfe6cc; }
+.live-chip.bad { background: #fde8e2; color: #9a3412; border-color: #f5c4b3; }
+.live-chip.warn { background: #fff4d6; color: #92400e; border-color: #f4dfa4; }
+.live-chip.object { background: #eef0f4; color: #334155; border-color: #d9dee7; }
+.live-chip.muted { background: #f6f2ec; color: var(--ink-soft); }
+.live-people { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.live-people li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    font-size: 0.92rem;
+}
+.live-people li.status-compliant { border-color: #bfe6cc; background: #f3fbf5; }
+.live-people li.status-violation { border-color: #f5c4b3; background: #fff5f1; }
+.live-people li.status-pending { border-color: #f4dfa4; background: #fffaf0; }
+.live-people .live-items { display: inline-flex; gap: 10px; align-items: center; }
+.live-item { display: inline-flex; align-items: center; gap: 3px; }
+.live-item .live-mark.check { color: #166534; }
+.live-item .live-mark.x { color: #9a3412; }
+.live-item .live-mark.clock { color: #92400e; }
+.live-people .live-status { margin-left: auto; }
+.live-people li.status-violation .live-status { background: #fde8e2; color: #9a3412; }
+.live-people li.status-pending .live-status { background: #fff4d6; color: #92400e; }
+.live-meta { font-size: 0.82rem; margin: 0; }
 
 .settings-grid { grid-template-columns: 1.15fr 0.85fr; align-items: start; }
 .account-grid { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }

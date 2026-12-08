@@ -13,6 +13,13 @@
                 <div class="stage-off">This camera is turned off</div>
             {% endif %}
         </div>
+        <div class="live-strip" data-live-camera="{{ cam.id }}" data-live-mode="full" aria-live="polite">
+            <div class="live-chips" data-live-chips>
+                <span class="live-chip note muted"><span class="live-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4.5l3 2"></path></svg></span><span class="live-label">Waiting for the analyser…</span></span>
+            </div>
+            <ul class="live-people" data-live-people hidden></ul>
+            <p class="live-meta quiet" data-live-meta></p>
+        </div>
         <div class="form-actions">
             <button class="btn secondary" type="button" id="fullscreen-cam">Full screen</button>
             <form method="post" action="{{ url_for('toggle_detection', camera_id=cam.id) }}">
@@ -29,10 +36,18 @@
             </form>
         </div>
         <ul class="legend">
-            <li><i class="swatch breach"></i> VIOLATION — missing Net Cap or gloves</li>
-            <li><i class="swatch ok"></i> COMPLIANT — Net Cap + gloves confirmed</li>
-            <li><i class="swatch hairnet"></i> Net Cap (Hairnet) — only head cover class in current model</li>
-            <li><i class="swatch glove"></i> Gloves on that person</li>
+            <li><i class="swatch breach"></i> VIOLATION — a required item is missing</li>
+            <li><i class="swatch ok"></i> COMPLIANT — PPE saved for this chef; rechecked every 3s</li>
+            {% for key, item in ppe_items.items() %}
+                {% set cap = ppe_capabilities[key] %}
+                <li>
+                    <i class="swatch ppe-{{ key | replace('_', '-') }}"></i>
+                    {{ item.label }} —
+                    {% if cap.enforced %}checked on each chef
+                    {% elif cap.supported %}detectable, not required
+                    {% else %}not configured{% endif %}
+                </li>
+            {% endfor %}
         </ul>
     </section>
     <aside class="panel facts">

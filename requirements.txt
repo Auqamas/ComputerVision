@@ -2,6 +2,7 @@ flask>=3.0
 opencv-python>=4.8
 ultralytics>=8.0
 numpy>=1.24
+pyyaml>=6.0
 pytest>=8.0
 requests>=2.31
 # Optional: Flask-WTF can replace the built-in CSRF helper if installed.

@@ -19,49 +19,31 @@
             <p class="quiet">Toggle what the kitchen expects on every monitored station.</p>
 
             <div class="sop-rule-grid">
+                {% set hints = {
+                    'net_cap': 'Hair fully covered by a hairnet on the line.',
+                    'gloves': 'Gloves on while handling food.',
+                    'apron': 'Apron worn over the torso.',
+                    'face_mask': 'Mask covering nose and mouth.'
+                } %}
+                {% for key, item in ppe_items.items() %}
+                {% set cap = ppe_capabilities[key] %}
                 <label class="sop-rule-card">
-                    <input type="checkbox" name="require_net_cap" value="1" {% if rules.require_net_cap %}checked{% endif %} {% if not ppe_capabilities.net_cap.supported %}disabled{% endif %}>
+                    <input type="checkbox" name="{{ item.rule }}" value="1" {% if rules[item.rule] %}checked{% endif %}>
                     <span>
-                        <strong>Net Cap</strong>
-                        <small>Hairnet class from the current weights.</small>
-                        {% if ppe_capabilities.net_cap.supported %}
-                            <span class="sop-badge ok">Supported · {{ 'enabled' if rules.require_net_cap else 'disabled' }}</span>
+                        <strong>{{ item.label }}</strong>
+                        <small>{{ hints[key] }}</small>
+                        {% if cap.supported and cap.required %}
+                            <span class="sop-badge ok">Checked live · “{{ cap.model_class }}”{% if cap.model_file %} · {{ cap.model_file }}{% endif %}</span>
+                        {% elif cap.supported %}
+                            <span class="sop-badge off">Detectable · not required{% if cap.model_file %} · {{ cap.model_file }}{% endif %}</span>
+                        {% elif cap.required %}
+                            <span class="sop-badge warn">Required · not configured (no model class)</span>
                         {% else %}
-                            <span class="sop-badge off">Not supported</span>
+                            <span class="sop-badge off">Not configured</span>
                         {% endif %}
                     </span>
                 </label>
-
-                <label class="sop-rule-card">
-                    <input type="checkbox" name="require_gloves" value="1" {% if rules.require_gloves %}checked{% endif %} {% if not ppe_capabilities.glove.supported %}disabled{% endif %}>
-                    <span>
-                        <strong>Gloves</strong>
-                        <small>Required on the cook and prep line.</small>
-                        {% if ppe_capabilities.glove.supported %}
-                            <span class="sop-badge ok">Supported · {{ 'enabled' if rules.require_gloves else 'disabled' }}</span>
-                        {% else %}
-                            <span class="sop-badge off">Not supported</span>
-                        {% endif %}
-                    </span>
-                </label>
-
-                <label class="sop-rule-card">
-                    <input type="checkbox" name="require_apron" value="1" {% if rules.require_apron %}checked{% endif %}>
-                    <span>
-                        <strong>Apron</strong>
-                        <small>Policy preference only — not detected yet.</small>
-                        <span class="sop-badge warn">Not configured for detection</span>
-                    </span>
-                </label>
-
-                <label class="sop-rule-card">
-                    <input type="checkbox" name="require_face_mask" value="1" {% if rules.require_face_mask %}checked{% endif %}>
-                    <span>
-                        <strong>Face mask</strong>
-                        <small>Policy preference only — not detected yet.</small>
-                        <span class="sop-badge warn">Not configured for detection</span>
-                    </span>
-                </label>
+                {% endfor %}
             </div>
 
             <h2 style="margin-top: 22px;">Detection timing</h2>
@@ -93,13 +75,49 @@
 
         <aside class="sop-side-card">
             <h3>What the model can do</h3>
+            {% if ppe_model_info.loaded %}
+                <p class="quiet">
+                    Loaded weights:
+                    {% for file in ppe_model_info.files %}
+                        <code>{{ file }}</code>{% if not loop.last %}, {% endif %}
+                    {% endfor %}<br>
+                    Classes: {{ ppe_model_info.classes | join(', ') }}
+                </p>
+            {% else %}
+                <p class="quiet">PPE weights did not load (<code>{{ ppe_model_info.file }}</code>). No PPE checks are running.</p>
+            {% endif %}
             <ul>
-                <li><strong>Net Cap</strong> — Hairnet detections only</li>
-                <li><strong>Gloves</strong> — Glove detections only</li>
-                <li>Chef Cap, Bouffant, Apron, Mask — not in current weights</li>
+                {% for key, item in ppe_items.items() %}
+                    {% set cap = ppe_capabilities[key] %}
+                    <li>
+                        <strong>{{ item.label }}</strong> —
+                        {% if cap.supported %}detected as “{{ cap.model_class }}”{% if cap.model_file %} ({{ cap.model_file }}){% endif %}{% else %}not in these weights{% endif %}
+                    </li>
+                {% endfor %}
+                <li>Chef Cap, Bouffant, Skull, Visor caps — not told apart by any loaded class</li>
             </ul>
+            {% if ppe_model_info.report %}
+                {% set report = ppe_model_info.report %}
+                {% set metrics = report.metrics or {} %}
+                <p class="quiet" style="margin-top: 14px;">
+                    Source: {{ report.source or report.dataset or 'trained weights' }}.
+                    {% if metrics.map50 is not none %}
+                        Validation{% if report.val_images %} ({{ report.val_images }} images{% if report.epochs_completed %}, {{ report.epochs_completed }} epochs{% endif %}){% endif %}:
+                        mAP50 {{ '%.3f'|format(metrics.map50) }}{% if metrics.precision is not none %},
+                        precision {{ '%.3f'|format(metrics.precision) }}{% endif %}{% if metrics.recall is not none %},
+                        recall {{ '%.3f'|format(metrics.recall) }}{% endif %}.
+                    {% elif report.notes %}
+                        {{ report.notes }}
+                    {% endif %}
+                </p>
+            {% elif ppe_model_info.loaded and not ppe_model_info.is_trained_sop_model %}
+                <p class="quiet" style="margin-top: 14px;">
+                    These are the original 2-class weights. Run <code>train_ppe_model.py</code> or
+                    <code>colab_train_ppe_model.ipynb</code> for the 4-class Kitchen SOP model; apron and face mask stay not configured until then.
+                </p>
+            {% endif %}
             <p class="quiet" style="margin-top: 14px;">
-                Saving updates the live thresholds for this running app. Unsupported PPE stays visible here as policy notes, never as fake detections.
+                Saving applies the thresholds and required items to this running app. A required item with no model class is shown as not configured, never as a detection.
             </p>
         </aside>
     </div>

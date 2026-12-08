@@ -4,7 +4,7 @@
 {% block heading %}Kitchen floor{% endblock %}
 {% block content %}
 {% if not vision_ready %}
-    <p class="banner warn">Detection models did not load. Video still plays, but Net Cap and glove checks are paused.</p>
+    <p class="banner warn">Detection models did not load. Video still plays, but PPE checks are paused.</p>
 {% endif %}
 
 <section class="sop-strip" aria-label="Kitchen SOP rules">
@@ -12,14 +12,17 @@
         <strong>Each chef</strong>
         <span>Tracked with a stable Chef ID and independent PPE status</span>
     </article>
+    {% for key, item in ppe_items.items() %}
+    {% set cap = ppe_capabilities[key] %}
     <article>
-        <strong>Net Cap</strong>
-        <span>{% if ppe_capabilities.net_cap.supported %}Supported now (Hairnet){% else %}Not configured{% endif %}</span>
+        <strong>{{ item.label }}</strong>
+        <span>
+            {% if cap.enforced %}Checked live on every chef
+            {% elif cap.supported %}Detectable, switched off in SOP rules
+            {% else %}Not configured — no model class{% endif %}
+        </span>
     </article>
-    <article>
-        <strong>Gloves</strong>
-        <span>{% if ppe_capabilities.glove.supported %}Supported now — required on the line{% else %}Not configured{% endif %}</span>
-    </article>
+    {% endfor %}
 </section>
 
 <section class="stat-row" aria-label="Summary">
@@ -95,6 +98,13 @@
                             <div class="stage-off">This camera is turned off</div>
                         {% endif %}
                     </a>
+                    {% if cam.enabled %}
+                    <div class="live-strip compact" data-live-camera="{{ cam.id }}" data-live-mode="compact">
+                        <div class="live-chips" data-live-chips>
+                            <span class="live-chip note muted"><span class="live-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M12 8v4.5l3 2"></path></svg></span><span class="live-label">Waiting…</span></span>
+                        </div>
+                    </div>
+                    {% endif %}
                     <footer>
                         <code>{{ cam.preview }}</code>
                         <a href="{{ url_for('monitor_page') }}">Monitor</a>

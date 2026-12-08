@@ -1,0 +1,6 @@
+# Training data and run folders created by train_ppe_model.py
+datasets/
+runs/
+
+# Local / downloaded PPE weights (keep kitchen_sop_ppe.* if you want to share the active model)
+models/hf_*.pt

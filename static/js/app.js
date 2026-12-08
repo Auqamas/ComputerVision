@@ -144,6 +144,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     });
 
+    startLiveStrips();
+
     const fullscreenButton = document.getElementById("fullscreen-cam");
     const cameraStage = document.getElementById("camera-stage");
     fullscreenButton?.addEventListener("click", async () => {
@@ -337,6 +339,144 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
 });
+
+// Stroke icons for the live strip. Keys match PPE item ids from the API.
+const LIVE_ICONS = {
+    chefs: '<circle cx="12" cy="8" r="3.2"></circle><path d="M5 19c1.8-3.2 4-4.8 7-4.8S17.2 15.8 19 19"></path>',
+    check: '<path d="M5 12.5 9.2 16.7 19 7"></path>',
+    alert: '<path d="M12 3.8 20.8 19.2H3.2L12 3.8z"></path><path d="M12 10v4"></path><path d="M12 16.6h.01"></path>',
+    clock: '<circle cx="12" cy="12" r="8"></circle><path d="M12 8v4.5l3 2"></path>',
+    pause: '<path d="M9 6.5v11M15 6.5v11"></path>',
+    x: '<path d="M7 7l10 10M17 7 7 17"></path>',
+    net_cap: '<path d="M6.2 14.2c.4-4.6 2.7-7.2 5.8-7.2s5.4 2.6 5.8 7.2"></path><path d="M4.5 14.2h15"></path><path d="M8.2 14.2c.3 2.2 1.8 3.6 3.8 3.6s3.5-1.4 3.8-3.6"></path><path d="M9 11.4h6"></path>',
+    gloves: '<path d="M8.2 11.6V8a1.25 1.25 0 0 1 2.5 0v3.6"></path><path d="M10.7 10.6V6.5a1.25 1.25 0 0 1 2.5 0V11"></path><path d="M13.2 11.2V7.6a1.25 1.25 0 0 1 2.5 0V13"></path><path d="M8.2 12.4c-.9.4-1.6 1.2-1.6 2.3V16a2.6 2.6 0 0 0 2.6 2.6h5.2A2.5 2.5 0 0 0 16.8 16l.6-2.6a1.45 1.45 0 0 0-1.4-1.8h-.3"></path>',
+    apron: '<path d="M9 4.5h6"></path><path d="M10.2 4.5V7.4"></path><path d="M13.8 4.5V7.4"></path><path d="M7.8 8h8.4l1.3 11.2H6.5L7.8 8z"></path><path d="M7.8 8.4C5.8 9 4.6 10.3 4.3 12.2"></path><path d="M16.2 8.4c2 .6 3.2 1.9 3.5 3.8"></path>',
+    face_mask: '<path d="M8.4 11.2C9 8.6 10.3 7.2 12 7.2s3 1.4 3.6 4"></path><path d="M6.8 11.6c0 3.5 2.3 6 5.2 6s5.2-2.5 5.2-6"></path><path d="M6.8 11.6C5.2 12.1 4.2 13.2 4.2 14.5"></path><path d="M17.2 11.6c1.6.5 2.6 1.6 2.6 2.9"></path><path d="M9.2 14h5.6"></path>',
+};
+
+function iconSvg(name) {
+    const body = LIVE_ICONS[name];
+    if (!body) return "";
+    return `<svg viewBox="0 0 24 24" aria-hidden="true">${body}</svg>`;
+}
+
+// Live detection strip: icon and count chips under each camera, fed by /api/cameras/<id>/live.
+function liveChip(name, count, title, tone) {
+    const cls = tone ? ` ${tone}` : "";
+    return `<span class="live-chip${cls}" title="${esc(title)}"><span class="live-icon">${iconSvg(name)}</span><span class="live-count">${esc(count)}</span><span class="live-label">${esc(title)}</span></span>`;
+}
+
+function liveNote(name, text, tone) {
+    const cls = tone ? ` ${tone}` : "";
+    return `<span class="live-chip note${cls}"><span class="live-icon">${iconSvg(name)}</span><span class="live-label">${esc(text)}</span></span>`;
+}
+
+function renderLiveStrip(root, data) {
+    const chips = root.querySelector("[data-live-chips]");
+    const people = root.querySelector("[data-live-people]");
+    const meta = root.querySelector("[data-live-meta]");
+    const compact = root.dataset.liveMode === "compact";
+    if (!chips) return;
+
+    if (!data || data.available === false) {
+        chips.innerHTML = liveNote("clock", data?.reason || "No detection data", "muted");
+        if (people) people.hidden = true;
+        if (meta) meta.textContent = "";
+        return;
+    }
+
+    const chefs = data.chefs || {};
+    const parts = [];
+    parts.push(liveChip("chefs", chefs.total ?? 0, "Chefs in view", chefs.total ? "" : "muted"));
+    parts.push(liveChip("check", chefs.compliant ?? 0, "Compliant", chefs.compliant ? "good" : "muted"));
+    parts.push(liveChip("alert", chefs.violation ?? 0, "Violation", chefs.violation ? "bad" : "muted"));
+    if (!compact || chefs.pending) {
+        parts.push(liveChip("clock", chefs.pending ?? 0, "Still checking", chefs.pending ? "warn" : "muted"));
+    }
+
+    Object.values(data.items || {}).forEach((item) => {
+        if (!item.enforced && !item.detected && !item.bare) return;
+        const seen = item.detected;
+        const title = item.enforced
+            ? `${item.label}: ${item.worn} worn, ${item.missing} missing${item.bare ? `, ${item.bare} bare` : ""}`
+            : `${item.label}: ${seen} detected (not required)`;
+        let tone = "muted";
+        if (item.missing) tone = "bad";
+        else if (item.worn || seen) tone = "good";
+        const count = item.enforced ? `${item.worn}/${chefs.total ?? 0}` : seen;
+        parts.push(liveChip(item.icon, count, title, tone));
+    });
+
+    if (data.detector?.paused) {
+        parts.unshift(liveNote("pause", "Detection paused", "warn"));
+    }
+    chips.innerHTML = parts.join("");
+
+    if (people) {
+        const rows = data.people || [];
+        people.hidden = compact || rows.length === 0;
+        if (!compact && rows.length) {
+            people.innerHTML = rows.map((person) => {
+                const items = Object.entries(data.items || {})
+                    .filter(([, item]) => item.enforced)
+                    .map(([key, item]) => {
+                        const state = person.items?.[key];
+                        const mark = state === true ? "check" : (person.missing || []).includes(key) ? "x" : "clock";
+                        return `<span class="live-item" title="${esc(item.label)}"><span class="live-icon">${iconSvg(item.icon)}</span><span class="live-mark ${mark}">${iconSvg(mark)}</span></span>`;
+                    }).join("");
+                if (person.ready === false) {
+                    return `<li class="status-pending">
+                        <strong>${esc(person.label)}</strong>
+                        <span class="quiet">Checking PPE…</span>
+                        <span class="pill live-status">CHECKING</span>
+                    </li>`;
+                }
+                return `<li class="status-${esc(String(person.status).toLowerCase())}">
+                    <strong>${esc(person.label)}</strong>
+                    <span class="live-items">${items}</span>
+                    <span class="pill live-status">${esc(person.status)}</span>
+                </li>`;
+            }).join("");
+        }
+    }
+
+    if (meta) {
+        meta.textContent = data.updated_at ? `Updated ${data.updated_at}` : "";
+    }
+}
+
+function startLiveStrips() {
+    const strips = Array.from(document.querySelectorAll("[data-live-camera]"));
+    if (!strips.length) return;
+    let busy = false;
+    const tick = async () => {
+        if (busy || document.hidden) return;
+        busy = true;
+        try {
+            await Promise.all(strips.map(async (root) => {
+                const id = root.dataset.liveCamera;
+                try {
+                    const response = await fetch(`/api/cameras/${encodeURIComponent(id)}/live`, { cache: "no-store" });
+                    if (response.status === 401) {
+                        window.location.href = "/login";
+                        return;
+                    }
+                    if (!response.ok) {
+                        renderLiveStrip(root, { available: false, reason: `Server error ${response.status}` });
+                        return;
+                    }
+                    renderLiveStrip(root, await response.json());
+                } catch (error) {
+                    renderLiveStrip(root, { available: false, reason: "Server unreachable" });
+                }
+            }));
+        } finally {
+            busy = false;
+        }
+    };
+    tick();
+    setInterval(tick, 1000);
+}
 
 function esc(value) {
     return String(value ?? "").replace(/[&<>"']/g, (char) => ({

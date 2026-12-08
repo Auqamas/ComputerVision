@@ -1,0 +1,33 @@
+{
+  "trained_at": "2026-05-11 (upstream primary) + 2026-12-08 auxiliaries",
+  "dataset": "Multi-model Kitchen SOP coverage (not a single 4-class train)",
+  "source": "ensemble",
+  "base_weights": "see files",
+  "classes": ["Bare Hand", "Hairnet", "Glove", "Bare Hair", "apron", "no_apron", "Mask", "NO-Mask", "Gloves", "NO-Gloves"],
+  "sop_items": {
+    "gloves": "Glove (kitchen_sop_ppe.pt / Khawla)",
+    "net_cap": "Hairnet (kitchen_sop_ppe.pt / Khawla)",
+    "apron": "apron (hf_apron_best.pt / Yasir-Bhatti)",
+    "face_mask": "Mask (hf_safetyvision_v2_best.pt)"
+  },
+  "files": [
+    "models/kitchen_sop_ppe.pt",
+    "models/hf_apron_best.pt",
+    "models/hf_safetyvision_v2_best.pt"
+  ],
+  "train_images": null,
+  "train_fraction": null,
+  "val_images": null,
+  "epochs_requested": null,
+  "epochs_completed": null,
+  "imgsz": 640,
+  "device": "cpu ensemble",
+  "train_minutes": null,
+  "metrics": {"precision": null, "recall": null, "map50": null, "map50_95": null},
+  "per_class": {
+    "gloves_hairnet_author_map50": 0.973,
+    "apron_author": "Yasir-Bhatti/apron-detector (classes apron, no_apron)",
+    "mask_author_map50_safetyvision": 0.787
+  },
+  "notes": "The app runs three YOLO weight files and merges boxes. Gloves and Hairnet come from the Khawla hairnet-gloves v3 weights installed as kitchen_sop_ppe.pt. Apron comes from hf_apron_best.pt. Face Mask comes from hf_safetyvision_v2_best.pt (Mask / NO-Mask). This is not a single trained 4-class Kitchen SOP model; a unified model from colab_train_ppe_model.ipynb would replace the auxiliaries when available. Accuracy on real kitchen video is unmeasured."
+}

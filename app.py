@@ -1,11 +1,13 @@
 import atexit
 import csv
 import io
+import json
 import os
 import re
 import secrets
 import sqlite3
 import threading
+import uuid
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -36,6 +38,15 @@ from flask import (
 from ultralytics import YOLO
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from ppe_registry import (
+    PPE_ITEMS,
+    VIOLATION_LABELS,
+    absence_item_for_class,
+    map_absence_classes,
+    map_model_classes,
+    ppe_item_for_class,
+)
+
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "sop_database.db"
 INSTANCE_DIR = BASE_DIR / "instance"
@@ -48,14 +59,32 @@ DETECT_STRIDE = 2
 VIOLATION_STREAK = 6
 CLEAR_STREAK = 3
 CHEF_CONFIRM_FRAMES = 4
-TRACK_MISS_CONFIRMED = 18
-TRACK_MISS_UNCONFIRMED = 4
+# Keep a confirmed chef ID alive through brief occlusion / association gaps.
+TRACK_MISS_CONFIRMED = 160
+TRACK_MISS_UNCONFIRMED = 2
+# Time-based track lifetime (detector cycles vary from 0.1 s to 2 s on CPU).
+# A chef is drawn only while recently seen; a hidden chef is remembered a little
+# longer so the same person keeps the same ID when stepping back into view.
+TRACK_SHOW_SECONDS = 2.0
+TRACK_KEEP_SECONDS = 6.0
+# How often open chef sessions are written to the database.
+SESSION_SAVE_SECONDS = 5.0
 ALERT_COOLDOWN = 45
+# Once PPE is saved for a chef, keep that result until the next recheck.
+PPE_RECHECK_SECONDS = 3.0
+PPE_RECHECK_FRAMES = 5
 PERSON_CONF = 0.58
 PPE_CONF = 0.38
-GLOVE_CONF = 0.42
+# Gloves vary by colour/material, but too low a floor invents gloves on bare hands.
+GLOVE_CONF = 0.35
 HEADWEAR_CONF = 0.32
+# Absence classes ("Bare Hand", "Bare Hair") need to be fairly sure before they count against a chef.
+ABSENCE_CONF = 0.45
 DETECT_IMGSZ = 640
+# The PPE model may run at a different size; larger is more accurate but slower on CPU.
+PPE_IMGSZ = int(os.environ.get("PPE_IMGSZ") or 640)
+# Background detector: how long a camera keeps analysing after the last viewer leaves.
+ENGINE_IDLE_SECONDS = 20.0
 MIN_PERSON_HEIGHT_RATIO = 0.24
 MIN_PERSON_WIDTH_RATIO = 0.08
 MIN_PERSON_AREA_RATIO = 0.045
@@ -71,7 +100,60 @@ STATUS_COLORS = {
     "UNKNOWN": (110, 110, 110),
 }
 PERSON_MODEL_PATH = BASE_DIR / "yolov8n.pt"
-PPE_MODEL_PATH = BASE_DIR / "noheadcapmissingdataset.pt"
+# Original 2-class weights (Glove, Hairnet). Kept untouched as the fallback.
+LEGACY_PPE_MODEL_PATH = BASE_DIR / "noheadcapmissingdataset.pt"
+# Written by train_ppe_model.py once a training run finishes.
+TRAINED_PPE_MODEL_PATH = BASE_DIR / "models" / "kitchen_sop_ppe.pt"
+TRAINED_PPE_REPORT_PATH = BASE_DIR / "models" / "kitchen_sop_ppe.json"
+
+
+def resolve_ppe_model_path():
+    """PPE_MODEL_PATH env var, then the trained Kitchen SOP weights, then the legacy weights."""
+    override = (os.environ.get("PPE_MODEL_PATH") or "").strip()
+    if override:
+        path = Path(override)
+        return path if path.is_absolute() else BASE_DIR / path
+    if TRAINED_PPE_MODEL_PATH.exists():
+        return TRAINED_PPE_MODEL_PATH
+    return LEGACY_PPE_MODEL_PATH
+
+
+def resolve_ppe_aux_paths(primary_names):
+    """Extra PPE weights that fill SOP gaps the primary file does not cover.
+
+    Default auto-pick (when PPE_AUX_MODELS is unset):
+      - models/hf_apron_best.pt           → Apron / no_apron
+      - models/hf_safetyvision_v2_best.pt → Face Mask / NO-Mask (and glove absences)
+    Override with a semicolon-separated list of paths in PPE_AUX_MODELS, or set it to
+    "-" to disable auxiliaries.
+    """
+    override = (os.environ.get("PPE_AUX_MODELS") or "").strip()
+    if override == "-":
+        return []
+    if override:
+        paths = []
+        for part in override.split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            path = Path(part)
+            paths.append(path if path.is_absolute() else BASE_DIR / path)
+        return paths
+    covered = set(map_model_classes(primary_names or {}))
+    paths = []
+    apron = BASE_DIR / "models" / "hf_apron_best.pt"
+    mask = BASE_DIR / "models" / "hf_safetyvision_v2_best.pt"
+    if "apron" not in covered and apron.exists():
+        paths.append(apron)
+    if "face_mask" not in covered and mask.exists():
+        paths.append(mask)
+    return paths
+
+
+PPE_MODEL_PATH = resolve_ppe_model_path()
+# Which SOP items the kitchen requires. Loaded from sop_rules at startup; an item is
+# only enforced when it is required here AND the loaded PPE model can detect it.
+SOP_REQUIRED = {key: True for key in PPE_ITEMS}
 KITCHEN_STATIONS = (
     "Prep station",
     "Fryer / hot oil",
@@ -89,15 +171,6 @@ KITCHEN_HEADWEAR = {
     "visor_cap": "Visor Cap",
     "kitchen_cap": "Kitchen Cap",
 }
-HEADWEAR_COLORS = {
-    "Chef Cap": (52, 118, 168),
-    "Net Cap": (78, 143, 109),
-    "Bouffant Cap": (96, 132, 64),
-    "Skull Cap": (120, 110, 70),
-    "Visor Cap": (88, 98, 150),
-    "Kitchen Cap": (70, 120, 120),
-}
-
 app = Flask(__name__)
 INSTANCE_DIR.mkdir(exist_ok=True)
 secret_path = INSTANCE_DIR / "secret.key"
@@ -243,13 +316,40 @@ def migrate_db(conn):
             INSERT INTO sop_rules (
                 station, require_net_cap, require_gloves, require_apron, require_face_mask,
                 violation_confirm_frames, recovery_frames, min_person_conf, min_ppe_conf, updated_at
-            ) VALUES (NULL, 1, 1, 0, 0, ?, ?, ?, ?, ?)
+            ) VALUES (NULL, 1, 1, 1, 1, ?, ?, ?, ?, ?)
             """,
             (VIOLATION_STREAK, CLEAR_STREAK, PERSON_CONF, PPE_CONF, now_text()),
         )
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS chef_sessions (
+            id INTEGER PRIMARY KEY,
+            track_uid TEXT UNIQUE NOT NULL,
+            camera_id INTEGER,
+            user_id INTEGER,
+            chef_label TEXT,
+            first_seen TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            duration_s REAL NOT NULL DEFAULT 0,
+            cycles INTEGER NOT NULL DEFAULT 0,
+            last_status TEXT,
+            worst_status TEXT,
+            violation_cycles INTEGER NOT NULL DEFAULT 0,
+            items_json TEXT,
+            ended INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chef_sessions_camera ON chef_sessions(camera_id);
+        CREATE INDEX IF NOT EXISTS idx_chef_sessions_seen ON chef_sessions(first_seen);
+        """
+    )
     backfill_alert_rows(conn)
     current = conn.execute("SELECT MAX(version) AS v FROM schema_version").fetchone()["v"] or 0
-    target = 5
+    target = 7
+    if current < 6:
+        # v6: apron and face mask become part of the kitchen SOP. One-time switch-on;
+        # they are still only enforced once the loaded PPE model can detect them.
+        conn.execute("UPDATE sop_rules SET require_apron = 1, require_face_mask = 1 WHERE station IS NULL")
     if current < target:
         conn.execute(
             "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
@@ -261,6 +361,10 @@ def infer_violation_type(issue):
     text = (issue or "").lower()
     if "glove" in text:
         return "missing_gloves"
+    if "apron" in text:
+        return "missing_apron"
+    if "mask" in text:
+        return "missing_face_mask"
     if any(word in text for word in ("net cap", "hairnet", "head cover", "kitchen cap", "chef cap")):
         return "missing_net_cap"
     return None
@@ -341,18 +445,97 @@ def now_text():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# Supported by the currently loaded PPE weights (verified).
-MODEL_PPE_CAPABILITIES = {
-    "glove": {"label": "Gloves", "supported": True, "model_class": "Glove"},
-    "net_cap": {"label": "Net Cap", "supported": True, "model_class": "Hairnet"},
-    "chef_cap": {"label": "Chef Cap", "supported": False, "model_class": None},
-    "bouffant_cap": {"label": "Bouffant Cap", "supported": False, "model_class": None},
-    "skull_cap": {"label": "Skull Cap", "supported": False, "model_class": None},
-    "visor_cap": {"label": "Visor Cap", "supported": False, "model_class": None},
-    "kitchen_cap": {"label": "Kitchen Cap", "supported": False, "model_class": None},
-    "apron": {"label": "Apron", "supported": False, "model_class": None},
-    "face_mask": {"label": "Face Mask", "supported": False, "model_class": None},
-}
+def iter_ppe_models():
+    """Loaded PPE detectors: primary first, then auxiliaries that fill SOP gaps."""
+    return list(ppe_models)
+
+
+def ppe_class_map():
+    """{item_key: model class name} across every loaded PPE weight file."""
+    mapping = {}
+    for entry in iter_ppe_models():
+        for key, name in entry["items"].items():
+            mapping.setdefault(key, name)
+    return mapping
+
+
+def ppe_absence_map():
+    """{item_key: class_name} for absence classes across every loaded PPE weight file."""
+    mapping = {}
+    for entry in iter_ppe_models():
+        for key, name in entry["absences"].items():
+            mapping.setdefault(key, name)
+    return mapping
+
+
+def ppe_item_sources():
+    """{item_key: weight file name} — which file first provided each SOP class."""
+    sources = {}
+    for entry in iter_ppe_models():
+        for key in entry["items"]:
+            sources.setdefault(key, entry["path"].name)
+        for key in entry["absences"]:
+            sources.setdefault(f"absent:{key}", entry["path"].name)
+    return sources
+
+
+def active_ppe_items():
+    """SOP items enforced right now: required by the rules AND detectable by a loaded model."""
+    supported = ppe_class_map()
+    return [key for key in PPE_ITEMS if key in supported and SOP_REQUIRED.get(key)]
+
+
+def ppe_capabilities():
+    """What the loaded models can and cannot check, read from their class lists."""
+    supported = ppe_class_map()
+    sources = ppe_item_sources()
+    caps = {}
+    for key, meta in PPE_ITEMS.items():
+        is_supported = key in supported
+        required = bool(SOP_REQUIRED.get(key))
+        caps[key] = {
+            "label": meta["label"],
+            "supported": is_supported,
+            "model_class": supported.get(key),
+            "model_file": sources.get(key),
+            "required": required,
+            "enforced": is_supported and required,
+        }
+    # Head cover styles no available weights distinguish. Listed so the UI can say so.
+    for key in ("chef_cap", "bouffant_cap", "skull_cap", "visor_cap", "kitchen_cap"):
+        caps[key] = {
+            "label": KITCHEN_HEADWEAR[key],
+            "supported": False,
+            "model_class": None,
+            "model_file": None,
+            "required": False,
+            "enforced": False,
+        }
+    return caps
+
+
+def ppe_model_info():
+    """Primary file, auxiliaries, and only the four wearable classes."""
+    entries = iter_ppe_models()
+    supported = ppe_class_map()
+    classes = [str(supported[key]) for key in PPE_ITEMS if key in supported]
+    info = {
+        "loaded": bool(entries),
+        "file": PPE_MODEL_PATH.name,
+        "files": [entry["path"].name for entry in entries],
+        "is_trained_sop_model": PPE_MODEL_PATH == TRAINED_PPE_MODEL_PATH,
+        "classes": classes,
+        "sop_items": list(ppe_class_map()),
+        "report": None,
+    }
+    if info["is_trained_sop_model"] and TRAINED_PPE_REPORT_PATH.is_file():
+        try:
+            info["report"] = json.loads(TRAINED_PPE_REPORT_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"Could not read {TRAINED_PPE_REPORT_PATH.name}: {exc}")
+    return info
+
+
 discover_cache = {}
 discover_cache_lock = threading.Lock()
 
@@ -370,6 +553,64 @@ def load_model(path):
 
 person_model = load_model(PERSON_MODEL_PATH)
 ppe_model = load_model(PPE_MODEL_PATH)
+
+
+def _ppe_entry(path, model):
+    class_ids = [
+        index
+        for index, name in model.names.items()
+        if ppe_item_for_class(name) is not None or absence_item_for_class(name) is not None
+    ]
+    return {
+        "path": Path(path),
+        "model": model,
+        "items": map_model_classes(model.names),
+        "absences": map_absence_classes(model.names),
+        # Restrict auxiliary models to the four SOP wearables and internal
+        # missing/bare evidence. Goggles, hardhats, safety vests, etc. cannot
+        # be returned by inference.
+        "class_ids": class_ids,
+    }
+
+
+ppe_models = []
+if ppe_model is not None:
+    ppe_models.append(_ppe_entry(PPE_MODEL_PATH, ppe_model))
+    for aux_path in resolve_ppe_aux_paths(ppe_model.names):
+        if aux_path.resolve() == Path(PPE_MODEL_PATH).resolve():
+            continue
+        if any(entry["path"].resolve() == aux_path.resolve() for entry in ppe_models):
+            continue
+        aux = load_model(aux_path)
+        if aux is None:
+            continue
+        entry = _ppe_entry(aux_path, aux)
+        # Skip auxiliaries that add nothing new for SOP items or their absences.
+        already = set(ppe_class_map()) | {f"absent:{k}" for k in ppe_absence_map()}
+        gains = set(entry["items"]) | {f"absent:{k}" for k in entry["absences"]}
+        if not (gains - already):
+            print(f"Skipping PPE auxiliary {aux_path.name}: no new SOP classes")
+            continue
+        ppe_models.append(entry)
+        print(
+            f"PPE auxiliary {aux_path.name}: "
+            + ", ".join(f"{k}←{v}" for k, v in sorted(entry["items"].items()))
+            + (
+                (" | absences " + ", ".join(f"{k}←{v}" for k, v in sorted(entry["absences"].items())))
+                if entry["absences"]
+                else ""
+            )
+        )
+if ppe_models:
+    print(
+        "PPE coverage: "
+        + ", ".join(
+            f"{PPE_ITEMS[k]['label']} ({ppe_item_sources().get(k)})"
+            for k in PPE_ITEMS
+            if k in ppe_class_map()
+        )
+        or "(none)"
+    )
 
 
 def login_required(view):
@@ -414,6 +655,15 @@ def csrf_ok():
 @app.context_processor
 def inject_csrf():
     return {"csrf_token": ensure_csrf_token}
+
+
+@app.context_processor
+def inject_ppe():
+    return {
+        "ppe_capabilities": ppe_capabilities(),
+        "ppe_model_info": ppe_model_info(),
+        "ppe_items": PPE_ITEMS,
+    }
 
 
 @app.before_request
@@ -1067,30 +1317,9 @@ def xyxy_of(box):
     return (int(x1), int(y1), int(x2), int(y2))
 
 
-def supported_ppe_class_names():
-    """Exact class names present in the loaded PPE weights (never invent others)."""
-    if ppe_model is None:
-        return set()
-    return {str(name) for name in ppe_model.names.values()}
-
-
 def classify_headwear(class_name):
-    """Map only model-supported headwear classes. Current weights: Hairnet → Net Cap."""
-    raw = (class_name or "").strip()
-    lower = raw.lower().replace("-", " ").replace("_", " ")
-    supported = supported_ppe_class_names()
-    # Prefer exact model vocabulary.
-    if supported:
-        if raw in supported or any(name.lower() == lower for name in supported):
-            if "hairnet" in lower or lower in {"hair net", "net cap", "netcap"}:
-                return KITCHEN_HEADWEAR["net_cap"]
-            if "glove" in lower:
-                return None
-            # Unknown but present class name — do not pretend it is a kitchen cap type.
-            return None
-        return None
-    # Fallback if model names unavailable: only Hairnet-like labels.
-    if "hairnet" in lower or lower in {"hair net", "net cap", "netcap"}:
+    """Only a hairnet-type class counts as a head cover (shown as Net Cap)."""
+    if ppe_item_for_class(class_name) == "net_cap":
         return KITCHEN_HEADWEAR["net_cap"]
     return None
 
@@ -1106,18 +1335,36 @@ def association_score(box_a, box_b, frame_diag=1.0):
     return MATCH_IOU_WEIGHT * overlap + MATCH_CENTER_WEIGHT * center_score
 
 
-def compliance_status(track):
-    """Independent per-chef status with temporal smoothing."""
+def compliance_status(track, active=None):
+    """Independent per-chef status with temporal smoothing.
+
+    `active` is the list of SOP items enforced right now (required by the rules
+    and detectable by the loaded model). With nothing to enforce the honest
+    answer is UNKNOWN, never COMPLIANT.
+    """
     if not track.get("confirmed"):
         return "UNKNOWN"
-    if track.get("cap_ok") and track.get("glove_ok"):
+    if active is None:
+        active = active_ppe_items()
+    if not active:
+        return "UNKNOWN"
+    states = track.get("ppe") or {}
+    missing = [key for key in active if not (states.get(key) or {}).get("ok")]
+    if not missing:
         return "COMPLIANT"
     # Require sustained misses before declaring VIOLATION (avoids flicker).
-    cap_violating = (not track.get("cap_ok")) and track.get("cap_miss", 0) >= VIOLATION_STREAK
-    glove_violating = (not track.get("glove_ok")) and track.get("glove_miss", 0) >= VIOLATION_STREAK
-    if cap_violating or glove_violating:
+    if any((states.get(key) or {}).get("miss", 0) >= VIOLATION_STREAK for key in missing):
         return "VIOLATION"
     return "PENDING"
+
+
+def item_is_missing(track, key):
+    """True once an item has been absent long enough to count as a violation."""
+    if track.get("ppe_locked"):
+        # Between rechecks the saved result is authoritative.
+        return not bool((track.get("ppe_saved") or {}).get(key))
+    state = (track.get("ppe") or {}).get(key) or {}
+    return (not state.get("ok")) and state.get("miss", 0) >= VIOLATION_STREAK
 
 
 def headwear_score(person, item):
@@ -1138,29 +1385,97 @@ def headwear_score(person, item):
 
 
 def glove_score(person, item):
+    """Score how well a glove box belongs to this chef.
+
+    Accepts gloves anywhere on the mid/lower person box (and a little below it), so
+    blue, white, latex and nitrile gloves still count when hands are near the edge
+    of a close-up frame.
+    """
     hands = hand_region(person)
-    body = expand_box(person, 0.05)
+    body = expand_box(person, 0.08)
+    x1, y1, x2, y2 = person
+    height = max(1, y2 - y1)
+    lower = (int(x1 - 0.2 * (x2 - x1)), int(y1 + 0.35 * height), int(x2 + 0.2 * (x2 - x1)), int(y2 + 0.25 * height))
     box = item["box"]
     cx, cy = center(box)
-    # Gloves belong on the lower/mid body of a chef, never as a stand-alone person.
-    if cy < person[1] + 0.2 * (person[3] - person[1]):
+    # Gloves belong on the mid/lower body, never on the head.
+    if cy < y1 + 0.18 * height:
         return 0.0
-    if not (point_in(hands, (cx, cy)) or point_in(body, (cx, cy)) or mostly_inside(box, hands, 0.1)):
+    if not (
+        point_in(hands, (cx, cy))
+        or point_in(lower, (cx, cy))
+        or point_in(body, (cx, cy))
+        or mostly_inside(box, hands, 0.08)
+        or mostly_inside(box, lower, 0.08)
+    ):
         return 0.0
-    score = iou(box, hands) * 3.2 + iou(box, body) * 0.8
-    if mostly_inside(box, hands, 0.12):
+    score = iou(box, hands) * 3.2 + iou(box, lower) * 2.4 + iou(box, body) * 0.6
+    if mostly_inside(box, hands, 0.1) or mostly_inside(box, lower, 0.1):
         score += 1.2
+    # Tiny hand-sized glove boxes that sit on this person still count.
+    if box_area(box) < 0.08 * box_area(person) and point_in(expand_box(person, 0.12), (cx, cy)):
+        score += 0.8
     score += float(item.get("conf", 0)) * 0.5
     return score
+
+
+def torso_region(box):
+    x1, y1, x2, y2 = box
+    width = x2 - x1
+    height = y2 - y1
+    return (int(x1 - 0.05 * width), int(y1 + 0.18 * height), int(x2 + 0.05 * width), int(y2 + 0.05 * height))
+
+
+def apron_score(person, item):
+    """Aprons sit on the torso, below the head."""
+    torso = torso_region(person)
+    box = item["box"]
+    cx, cy = center(box)
+    if cy < person[1] + 0.2 * (person[3] - person[1]):
+        return 0.0
+    if not (point_in(torso, (cx, cy)) or mostly_inside(box, torso, 0.5)):
+        return 0.0
+    score = iou(box, torso) * 3.0
+    if mostly_inside(box, torso, 0.6):
+        score += 0.8
+    score += float(item.get("conf", 0)) * 0.5
+    return score
+
+
+def mask_score(person, item):
+    """Face masks sit on the head, in the upper part of the person box."""
+    head = head_region(person)
+    box = item["box"]
+    cx, cy = center(box)
+    if cy > person[1] + 0.6 * (person[3] - person[1]):
+        return 0.0
+    if not point_in(head, (cx, cy)):
+        return 0.0
+    score = iou(box, head) * 3.0 + 0.8
+    if mostly_inside(box, head, 0.6):
+        score += 0.6
+    score += float(item.get("conf", 0)) * 0.5
+    return score
+
+
+PPE_SCORE_FUNCTIONS = {
+    "net_cap": headwear_score,
+    "gloves": glove_score,
+    "apron": apron_score,
+    "face_mask": mask_score,
+}
 
 
 def assign_items(people, items, score_fn, max_per_person=1):
     """Give each PPE item to at most one person so multiple chefs stay separate."""
     pairs = []
+    # Gloves are small and often sit on the edge of the person box; a slightly lower
+    # bar keeps colour-varied gloves attached to the right chef.
+    min_score = 0.18 if score_fn is glove_score else 0.25
     for person_index, person in enumerate(people):
         for item_index, item in enumerate(items):
             score = score_fn(person, item)
-            if score > 0.25:
+            if score > min_score:
                 pairs.append((score, person_index, item_index))
     pairs.sort(reverse=True, key=lambda row: row[0])
     used_items = set()
@@ -1203,10 +1518,14 @@ def looks_like_hand_not_chef(box, frame_h, frame_w, gloves):
         return True
     if area_ratio < MIN_PERSON_AREA_RATIO:
         return True
+    # Close-up upper-body webcam shots are short/wide; still treat them as chefs so
+    # glove checks can run when hands are in frame. Keep rejecting tiny hand boxes.
+    close_up = area_ratio >= 0.20 and width >= frame_w * 0.32 and height >= frame_h * 0.32
     if aspect < MIN_PERSON_ASPECT or aspect > MAX_PERSON_ASPECT:
-        return True
+        if not (close_up and 0.55 <= aspect <= MAX_PERSON_ASPECT):
+            return True
     # Hands are usually low in the frame and short.
-    if y1 > frame_h * 0.55 and height < frame_h * 0.42:
+    if y1 > frame_h * 0.55 and height < frame_h * 0.42 and not close_up:
         return True
     for glove in gloves:
         gbox = glove["box"]
@@ -1229,19 +1548,81 @@ def is_valid_chef_person(box, conf, frame_h, frame_w, gloves):
     return True
 
 
+def ppe_min_conf(key):
+    if key == "gloves":
+        return GLOVE_CONF
+    if key == "net_cap":
+        return HEADWEAR_CONF
+    return PPE_CONF
+
+
+def empty_detections():
+    return {key: [] for key in PPE_ITEMS}
+
+
+def _collect_ppe_boxes(model_result, names, frame_h, frame_w, detections, negatives):
+    """Append PPE / absence boxes from one YOLO result into the shared maps."""
+    for box in model_result.boxes or []:
+        rect = xyxy_of(box)
+        if box_area(rect) < 90:
+            continue
+        conf = float(box.conf[0]) if box.conf is not None else 0.0
+        class_name = names[int(box.cls[0])]
+        key = ppe_item_for_class(class_name)
+        if key is None:
+            absent = absence_item_for_class(class_name)
+            if absent is not None and conf >= ABSENCE_CONF:
+                negatives[absent].append({"box": rect, "label": str(class_name), "conf": conf})
+            continue
+        if conf < ppe_min_conf(key):
+            continue
+        if key == "gloves":
+            gw = rect[2] - rect[0]
+            gh = rect[3] - rect[1]
+            # Ignore huge glove boxes that are really whole torsos.
+            if gw * gh > frame_h * frame_w * 0.18:
+                continue
+        elif key == "net_cap":
+            # Head covers should sit in the upper part of a person, not on a hand.
+            if center(rect)[1] > frame_h * 0.72:
+                continue
+        elif key == "apron":
+            cy = center(rect)[1]
+            # Aprons sit on the torso — reject floor / ceiling false hits.
+            if cy < frame_h * 0.18 or cy > frame_h * 0.92:
+                continue
+            if box_area(rect) < frame_h * frame_w * 0.01:
+                continue
+        elif key == "face_mask":
+            if center(rect)[1] > frame_h * 0.65:
+                continue
+        detections[key].append({"box": rect, "label": PPE_ITEMS[key]["label"], "conf": conf})
+
+
 def raw_detect(frame):
-    """Detect real chefs only, plus kitchen head covers and gloves."""
-    people = []
-    headwear = []
-    gloves = []
-    if person_model is None or ppe_model is None:
-        return people, headwear, gloves, []
+    """Detect chefs, every SOP PPE class any loaded model provides, absence
+    evidence (e.g. "Bare Hand", "no_apron", "NO-Mask").
+
+    Multiple PPE weight files may run: the primary Kitchen SOP / hairnet-gloves
+    model, plus auxiliaries that fill Apron and Face Mask when the primary file
+    does not contain those classes. Only the four wearable categories are exposed;
+    absence classes are internal evidence. Boxes are merged and NMS'd.
+    """
+    result = {
+        "people": [],
+        "person_confs": [],
+        "detections": empty_detections(),
+        "negatives": empty_detections(),
+        "objects": {},
+    }
+    models = iter_ppe_models()
+    if person_model is None or not models:
+        return result
 
     frame_h, frame_w = frame.shape[:2]
     person_ids = [index for index, name in person_model.names.items() if str(name).lower() == "person"]
     if not person_ids:
         person_ids = [0]
-
     with infer_lock:
         person_result = person_model.predict(
             frame,
@@ -1252,44 +1633,32 @@ def raw_detect(frame):
             imgsz=DETECT_IMGSZ,
             device="cpu",
         )[0]
-        ppe_result = ppe_model.predict(
-            frame,
-            conf=min(PPE_CONF, GLOVE_CONF, HEADWEAR_CONF),
-            iou=0.4,
-            verbose=False,
-            imgsz=DETECT_IMGSZ,
-            device="cpu",
-        )[0]
+        ppe_results = []
+        for entry in models:
+            ppe_results.append(
+                (
+                    entry,
+                    entry["model"].predict(
+                        frame,
+                        classes=entry["class_ids"],
+                        conf=min(PPE_CONF, GLOVE_CONF, HEADWEAR_CONF, ABSENCE_CONF),
+                        iou=0.4,
+                        verbose=False,
+                        imgsz=PPE_IMGSZ,
+                        device="cpu",
+                    )[0],
+                )
+            )
 
-    for box in ppe_result.boxes or []:
-        rect = xyxy_of(box)
-        if box_area(rect) < 90:
-            continue
-        conf = float(box.conf[0]) if box.conf is not None else 0.0
-        raw_name = str(ppe_model.names[int(box.cls[0])])
-        lower = raw_name.lower()
-        if "glove" in lower:
-            if conf < GLOVE_CONF:
-                continue
-            gw = rect[2] - rect[0]
-            gh = rect[3] - rect[1]
-            # Ignore huge glove boxes that are really whole torsos.
-            if gw * gh > frame_h * frame_w * 0.18:
-                continue
-            gloves.append({"box": rect, "label": "Glove", "conf": conf})
-            continue
-        if conf < HEADWEAR_CONF:
-            continue
-        head_label = classify_headwear(raw_name)
-        if head_label:
-            # Head covers should sit in the upper part of a person, not on a hand.
-            cx, cy = center(rect)
-            if cy > frame_h * 0.72:
-                continue
-            headwear.append({"box": rect, "label": head_label, "conf": conf})
+    detections = result["detections"]
+    negatives = result["negatives"]
+    for entry, ppe_result in ppe_results:
+        _collect_ppe_boxes(ppe_result, entry["model"].names, frame_h, frame_w, detections, negatives)
 
-    gloves = nms_boxes(gloves, 0.4)
-    headwear = nms_boxes(headwear, 0.4)
+    for key in detections:
+        detections[key] = nms_boxes(detections[key], 0.4)
+        negatives[key] = nms_boxes(negatives[key], 0.4)
+    gloves = detections["gloves"]
 
     person_candidates = []
     for box in person_result.boxes or []:
@@ -1301,84 +1670,202 @@ def raw_detect(frame):
 
     person_candidates = nms_boxes(person_candidates, 0.5)
     person_candidates.sort(key=lambda item: item["box"][0])
-    people = [item["box"] for item in person_candidates]
-    person_confs = [float(item.get("conf", 0.0)) for item in person_candidates]
-    return people, headwear, gloves, person_confs
+    result["people"] = [item["box"] for item in person_candidates]
+    result["person_confs"] = [float(item.get("conf", 0.0)) for item in person_candidates]
+    return result
 
 
 class LineTracker:
-    """Per-camera chef IDs with IoU+center association and smoothed PPE status."""
+    """Per-camera chef IDs with sticky PPE status and a 3s recheck cycle.
+
+    Flow for each chef:
+    1. Confirm the person, then acquire PPE with the usual short streaks.
+    2. Once every required item is settled (YES or NO), save that result.
+    3. Hold the saved result for PPE_RECHECK_SECONDS — brief misses do not flicker,
+       but a sustained absence clears a false YES early.
+    4. After 3s, sample a few frames again and overwrite the saved result.
+    """
 
     def __init__(self):
         self.tracks = []
         self.next_id = 1
+        # Confirmed chefs that left the frame; drained by the engine to close their session.
+        self.finished = []
 
-    def _new_track(self, person, cap_label, has_cap, has_glove, glove_count, person_conf):
+    def _new_track(self, person, person_conf):
+        now = time.time()
         track = {
             "id": self.next_id,
+            "uid": uuid.uuid4().hex[:16],
+            "first_seen": now,
+            "last_seen": now,
+            "cycles": 0,
+            "item_yes": {key: 0 for key in PPE_ITEMS},
+            "item_no": {key: 0 for key in PPE_ITEMS},
+            "status_counts": {},
             "box": person,
             "seen": True,
             "miss": 0,
             "hits": 1,
             "confirmed": False,
             "was_compliant": False,
-            "cap_ok": False,
-            "glove_ok": False,
-            "cap_label": cap_label,
-            "glove_count": glove_count,
             "person_conf": person_conf,
-            "cap_conf": 0.0,
-            "glove_conf": 0.0,
-            "cap_streak": 1 if has_cap else 0,
-            "cap_miss": 0 if has_cap else 1,
-            "glove_streak": 1 if has_glove else 0,
-            "glove_miss": 0 if has_glove else 1,
+            "ppe": {
+                key: {"ok": False, "streak": 0, "miss": 0, "conf": 0.0, "count": 0}
+                for key in PPE_ITEMS
+            },
+            "ppe_locked": False,
+            "ppe_saved": {},
+            "ppe_checked_at": None,
+            "recheck_frames": 0,
+            "recheck_hits": {key: 0 for key in PPE_ITEMS},
+            "hold_hit": {key: 0 for key in PPE_ITEMS},
+            "hold_miss": {key: 0 for key in PPE_ITEMS},
             "status": "UNKNOWN",
         }
         self.next_id += 1
         return track
 
-    def _apply_ppe(self, track, person_caps, person_gloves):
-        cap_label = person_caps[0]["label"] if person_caps else None
-        has_cap = cap_label is not None
-        has_glove = len(person_gloves) >= 1
-        track["glove_count"] = len(person_gloves)
-        track["cap_conf"] = float(person_caps[0].get("conf", 0.0)) if person_caps else 0.0
-        track["glove_conf"] = max((float(g.get("conf", 0.0)) for g in person_gloves), default=0.0)
-        if has_cap:
-            track["cap_streak"] += 1
-            track["cap_miss"] = 0
-            track["cap_label"] = cap_label
-            if track["confirmed"] and track["cap_streak"] >= CLEAR_STREAK:
-                track["cap_ok"] = True
+    def _sync_ppe_from_saved(self, track, active):
+        saved = track.get("ppe_saved") or {}
+        for key in active:
+            ok = bool(saved.get(key))
+            state = track["ppe"][key]
+            state["ok"] = ok
+            state["miss"] = 0 if ok else VIOLATION_STREAK
+            state["streak"] = CLEAR_STREAK if ok else 0
+
+    def _lock_ppe(self, track, active, now):
+        track["ppe_saved"] = {key: bool(track["ppe"][key]["ok"]) for key in active}
+        track["ppe_locked"] = True
+        track["ppe_checked_at"] = now
+        track["recheck_frames"] = 0
+        track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
+        track["hold_hit"] = {key: 0 for key in PPE_ITEMS}
+        track["hold_miss"] = {key: 0 for key in PPE_ITEMS}
+        self._sync_ppe_from_saved(track, active)
+
+    def _apply_ppe(self, track, found, active, negative=None):
+        """`found` = PPE boxes on this chef; `negative` = absence boxes ("Bare Hand").
+
+        A frame that shows the bare body part counts as two misses: the model is
+        telling us the item is absent, not merely failing to see it.
+        """
+        now = time.time()
+        negative = negative or {}
+        for key in PPE_ITEMS:
+            state = track["ppe"][key]
+            items = found.get(key) or []
+            state["count"] = len(items)
+            state["conf"] = max((float(item.get("conf", 0.0)) for item in items), default=0.0)
+            state["bare"] = len(negative.get(key) or [])
+
+        def miss_weight(key):
+            return 2 if negative.get(key) else 1
+
+        if not track.get("ppe_locked"):
+            # First pass: gather a stable YES/NO for every enforced item, then save it.
+            for key in PPE_ITEMS:
+                state = track["ppe"][key]
+                items = found.get(key) or []
+                if items and not negative.get(key):
+                    state["streak"] += 1
+                    state["miss"] = 0
+                    if track["confirmed"] and state["streak"] >= CLEAR_STREAK:
+                        state["ok"] = True
+                else:
+                    state["miss"] += miss_weight(key)
+                    state["streak"] = 0
+                    if state["miss"] >= VIOLATION_STREAK:
+                        state["ok"] = False
+            if track["confirmed"] and active:
+                settled = all(
+                    track["ppe"][key]["ok"] or track["ppe"][key]["miss"] >= VIOLATION_STREAK
+                    for key in active
+                )
+                if settled:
+                    self._lock_ppe(track, active, now)
         else:
-            track["cap_miss"] += 1
-            track["cap_streak"] = 0
-            if track["cap_miss"] >= VIOLATION_STREAK:
-                track["cap_ok"] = False
-                track["cap_label"] = None
-        if has_glove:
-            track["glove_streak"] += 1
-            track["glove_miss"] = 0
-            if track["confirmed"] and track["glove_streak"] >= CLEAR_STREAK:
-                track["glove_ok"] = True
-        else:
-            track["glove_miss"] += 1
-            track["glove_streak"] = 0
-            if track["glove_miss"] >= VIOLATION_STREAK:
-                track["glove_ok"] = False
-        status = compliance_status(track)
+            checked_at = track.get("ppe_checked_at") or now
+            holding = (now - checked_at) < PPE_RECHECK_SECONDS
+            saved = dict(track.get("ppe_saved") or {})
+            hold_hit = track.setdefault("hold_hit", {key: 0 for key in PPE_ITEMS})
+            hold_miss = track.setdefault("hold_miss", {key: 0 for key in PPE_ITEMS})
+            if holding:
+                # Brief misses keep the saved YES. Sustained absence clears a false YES
+                # early so bare hands are not stuck as Gloves: YES until the next cycle.
+                for key in active:
+                    if found.get(key) and not negative.get(key):
+                        hold_hit[key] = int(hold_hit.get(key) or 0) + 1
+                        hold_miss[key] = 0
+                        if hold_hit[key] >= CLEAR_STREAK:
+                            saved[key] = True
+                    else:
+                        hold_hit[key] = 0
+                        hold_miss[key] = int(hold_miss.get(key) or 0) + miss_weight(key)
+                        if hold_miss[key] >= VIOLATION_STREAK:
+                            saved[key] = False
+                track["ppe_saved"] = saved
+                self._sync_ppe_from_saved(track, active)
+                track["recheck_frames"] = 0
+                track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
+            else:
+                # Recheck window: need repeated hits to keep YES (one lucky frame is not enough).
+                track["recheck_frames"] = int(track.get("recheck_frames") or 0) + 1
+                hits = track.setdefault("recheck_hits", {key: 0 for key in PPE_ITEMS})
+                bare = track.setdefault("recheck_bare", {key: 0 for key in PPE_ITEMS})
+                for key in active:
+                    if found.get(key):
+                        hits[key] = int(hits.get(key) or 0) + 1
+                    if negative.get(key):
+                        bare[key] = int(bare.get(key) or 0) + 1
+                if track["recheck_frames"] >= max(1, PPE_RECHECK_FRAMES):
+                    need = max(2, CLEAR_STREAK)
+                    track["ppe_saved"] = {
+                        key: int(hits.get(key) or 0) >= need and int(hits.get(key) or 0) > int(bare.get(key) or 0)
+                        for key in active
+                    }
+                    track["recheck_bare"] = {key: 0 for key in PPE_ITEMS}
+                    track["ppe_checked_at"] = now
+                    track["recheck_frames"] = 0
+                    track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
+                    track["hold_hit"] = {key: 0 for key in PPE_ITEMS}
+                    track["hold_miss"] = {key: 0 for key in PPE_ITEMS}
+                    self._sync_ppe_from_saved(track, active)
+
+        status = compliance_status(track, active)
         track["status"] = status
         if status == "COMPLIANT":
             track["was_compliant"] = True
 
-    def update(self, people, headwear, gloves, person_confs=None):
+    def update(self, people, detections, person_confs=None, negatives=None):
+        """`detections` maps SOP item keys (see PPE_ITEMS) to detected boxes;
+        `negatives` maps the same keys to absence boxes ("Bare Hand")."""
+        detections = detections or {}
+        negatives = negatives or {}
+        active = active_ppe_items()
         used_tracks = set()
         for track in self.tracks:
             track["seen"] = False
 
-        head_map = assign_items(people, headwear, headwear_score, max_per_person=1)
-        glove_map = assign_items(people, gloves, glove_score, max_per_person=2)
+        item_maps = {
+            key: assign_items(
+                people,
+                detections.get(key) or [],
+                PPE_SCORE_FUNCTIONS[key],
+                max_per_person=PPE_ITEMS[key]["max_per_person"],
+            )
+            for key in PPE_ITEMS
+        }
+        negative_maps = {
+            key: assign_items(
+                people,
+                negatives.get(key) or [],
+                PPE_SCORE_FUNCTIONS[key],
+                max_per_person=2,
+            )
+            for key in PPE_ITEMS
+        }
         person_confs = person_confs or [0.0] * len(people)
         frame_diag = 1.0
         if people:
@@ -1397,20 +1884,14 @@ class LineTracker:
                     best_score = score
                     best_idx = index
 
-            person_caps = head_map.get(person_index, [])
-            person_gloves = glove_map.get(person_index, [])
-            cap_label = person_caps[0]["label"] if person_caps else None
-            has_cap = cap_label is not None
-            has_glove = len(person_gloves) >= 1
+            found = {key: item_maps[key].get(person_index, []) for key in PPE_ITEMS}
+            negative = {key: negative_maps[key].get(person_index, []) for key in PPE_ITEMS}
             conf = float(person_confs[person_index]) if person_index < len(person_confs) else 0.0
 
             if best_idx is None:
-                track = self._new_track(person, cap_label, has_cap, has_glove, len(person_gloves), conf)
-                if has_cap:
-                    track["cap_conf"] = float(person_caps[0].get("conf", 0.0))
-                if has_glove:
-                    track["glove_conf"] = max(float(g.get("conf", 0.0)) for g in person_gloves)
+                track = self._new_track(person, conf)
                 self.tracks.append(track)
+                used_tracks.add(len(self.tracks) - 1)
             else:
                 used_tracks.add(best_idx)
                 track = self.tracks[best_idx]
@@ -1421,82 +1902,220 @@ class LineTracker:
                 track["person_conf"] = conf
                 if track["hits"] >= CHEF_CONFIRM_FRAMES:
                     track["confirmed"] = True
-                self._apply_ppe(track, person_caps, person_gloves)
+            track["last_seen"] = time.time()
+            self._apply_ppe(track, found, active, negative)
+            self._record_stats(track, active)
 
+        now = time.time()
         alive = []
         for track in self.tracks:
             if track["seen"]:
                 alive.append(track)
                 continue
             track["miss"] += 1
-            limit = TRACK_MISS_UNCONFIRMED if not track.get("confirmed") else TRACK_MISS_CONFIRMED
-            if track["miss"] <= limit:
+            if track.get("confirmed"):
+                # Remember a hidden chef briefly (same ID on return), then forget.
+                keep = (now - track.get("last_seen", now)) <= TRACK_KEEP_SECONDS and track["miss"] <= TRACK_MISS_CONFIRMED
+            else:
+                # Unconfirmed boxes that vanish are noise: drop them fast.
+                keep = track["miss"] <= TRACK_MISS_UNCONFIRMED
+            if keep:
                 alive.append(track)
+            elif track.get("confirmed"):
+                self.finished.append(track)
         self.tracks = alive
 
         drawings = []
         person_reports = []
-        for item in headwear:
-            conf_txt = f" {item.get('conf', 0):.0%}" if item.get("conf") else ""
-            drawings.append(
-                {
-                    "box": item["box"],
-                    "lines": [f"{item['label']}{conf_txt}"],
-                    "color": HEADWEAR_COLORS.get(item["label"], (78, 143, 109)),
-                    "kind": "gear",
-                }
-            )
-        for item in gloves:
-            conf_txt = f" {item.get('conf', 0):.0%}" if item.get("conf") else ""
-            drawings.append(
-                {
-                    "box": item["box"],
-                    "lines": [f"Gloves{conf_txt}"],
-                    "color": (140, 98, 47),
-                    "kind": "gear",
-                }
-            )
+        for key, meta in PPE_ITEMS.items():
+            for item in detections.get(key) or []:
+                conf_txt = f" {item.get('conf', 0):.0%}" if item.get("conf") else ""
+                drawings.append(
+                    {
+                        "box": item["box"],
+                        "lines": [f"{meta['label']}{conf_txt}"],
+                        "color": meta["color"],
+                        "kind": "gear",
+                    }
+                )
+            # Absence classes remain internal evidence. Do not draw separate
+            # Bare Hand / Bare Hair / NO-Mask / no_apron boxes: the visible
+            # detector is intentionally limited to the four wearable items.
 
         for track in sorted(self.tracks, key=lambda row: row["box"][0]):
             if not track.get("confirmed"):
                 continue
-            status = track.get("status") or compliance_status(track)
+            # Only chefs actually in view are drawn; remembered ones stay hidden.
+            if now - track.get("last_seen", now) > TRACK_SHOW_SECONDS:
+                continue
+            label = f"Chef {track['id']}"
+            if not self.is_ready(track, active):
+                # Hold the verdict until the first full PPE check has finished.
+                drawings.append(
+                    {
+                        "box": track["box"],
+                        "lines": [f"{label} - checking..."],
+                        "color": STATUS_COLORS["UNKNOWN"],
+                        "kind": "person",
+                    }
+                )
+                person_reports.append(
+                    {
+                        "id": track["id"],
+                        "uid": track["uid"],
+                        "label": label,
+                        "status": "PENDING",
+                        "items": {},
+                        "missing": [],
+                        "person_conf": track.get("person_conf", 0.0),
+                        "ppe_locked": False,
+                        "next_check_s": None,
+                    }
+                )
+                continue
+            status = track.get("status") or compliance_status(track, active)
             track["status"] = status
             color = STATUS_COLORS.get(status, STATUS_COLORS["UNKNOWN"])
-            label = f"Chef {track['id']}"
-            if track["cap_ok"]:
-                cap_text = f"Net Cap: YES ({track.get('cap_label') or 'Net Cap'})"
-            elif status == "PENDING":
-                cap_text = "Net Cap: ..."
+            item_texts = []
+            for key in active:
+                state = track["ppe"][key]
+                if state["ok"]:
+                    answer = "YES"
+                elif item_is_missing(track, key):
+                    answer = "NO"
+                else:
+                    answer = "..."
+                item_texts.append(f"{PPE_ITEMS[key]['label']}: {answer}")
+            lines = [f"{label} - {status}"]
+            if not item_texts:
+                lines.append("No PPE checks configured")
+            elif len(item_texts) <= 2:
+                lines.extend(item_texts)
             else:
-                cap_text = "Net Cap: NO"
-            if track["glove_ok"]:
-                glove_text = "Gloves: YES"
-            elif status == "PENDING":
-                glove_text = "Gloves: ..."
-            else:
-                glove_text = "Gloves: NO"
-            lines = [f"{label} · {status}", cap_text, glove_text]
-            if track.get("person_conf"):
-                lines.append(f"Person {track['person_conf']:.0%}")
+                # Two items per line keeps the label compact with 3-4 checks.
+                for start in range(0, len(item_texts), 2):
+                    lines.append(" | ".join(item_texts[start:start + 2]))
             drawings.append({"box": track["box"], "lines": lines, "color": color, "kind": "person"})
             person_reports.append(
                 {
                     "id": track["id"],
+                    "uid": track["uid"],
                     "label": label,
                     "status": status,
-                    "cap_ok": track["cap_ok"],
-                    "glove_ok": track["glove_ok"],
-                    "cap_label": track.get("cap_label"),
-                    "missing_cap": status == "VIOLATION" and not track["cap_ok"],
-                    "missing_gloves": status == "VIOLATION" and not track["glove_ok"],
+                    "items": {key: bool(track["ppe"][key]["ok"]) for key in active},
+                    "missing": [key for key in active if item_is_missing(track, key)],
                     "person_conf": track.get("person_conf", 0.0),
+                    "ppe_locked": bool(track.get("ppe_locked")),
+                    "next_check_s": (
+                        max(0, int(PPE_RECHECK_SECONDS - (now - track["ppe_checked_at"])))
+                        if track.get("ppe_locked") and track.get("ppe_checked_at") is not None
+                        else None
+                    ),
                 }
             )
         return drawings, person_reports
 
+    @staticmethod
+    def is_ready(track, active):
+        """A chef's verdict is shown only after the first full PPE check settled."""
+        if not track.get("confirmed"):
+            return False
+        return bool(track.get("ppe_locked")) or not active
 
-def draw_overlay(frame, drawings, person_reports):
+    def _record_stats(self, track, active):
+        """Per-chef running totals kept for the private session record."""
+        if not track.get("confirmed"):
+            return
+        track["cycles"] = int(track.get("cycles") or 0) + 1
+        if not self.is_ready(track, active):
+            return
+        for key in active:
+            if track["ppe"][key]["ok"]:
+                track["item_yes"][key] += 1
+            elif item_is_missing(track, key):
+                track["item_no"][key] += 1
+        status = track.get("status") or "UNKNOWN"
+        track["status_counts"][status] = int(track["status_counts"].get(status) or 0) + 1
+
+    def drain_finished(self):
+        rows, self.finished = self.finished, []
+        return rows
+
+    def close_all(self):
+        """Hand back every confirmed chef (camera stopped / switched)."""
+        rows = self.drain_finished() + [track for track in self.tracks if track.get("confirmed")]
+        self.tracks = []
+        return rows
+
+
+def save_chef_sessions(camera, tracks, ended):
+    """Upsert private per-chef session rows. Never shown in the viewer UI."""
+    if not camera or not tracks:
+        return
+    stamp = now_text()
+    for track in tracks:
+        if not track.get("confirmed"):
+            continue
+        counts = track.get("status_counts") or {}
+        worst = "UNKNOWN"
+        for status in ("COMPLIANT", "PENDING", "VIOLATION"):
+            if counts.get(status):
+                worst = status
+        items = {
+            key: {
+                "yes": int((track.get("item_yes") or {}).get(key) or 0),
+                "no": int((track.get("item_no") or {}).get(key) or 0),
+            }
+            for key in PPE_ITEMS
+        }
+        first = float(track.get("first_seen") or time.time())
+        last = float(track.get("last_seen") or first)
+        try:
+            db_execute(
+                """
+                INSERT INTO chef_sessions (
+                    track_uid, camera_id, user_id, chef_label, first_seen, last_seen,
+                    duration_s, cycles, last_status, worst_status, violation_cycles,
+                    items_json, ended, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(track_uid) DO UPDATE SET
+                    last_seen = excluded.last_seen,
+                    duration_s = excluded.duration_s,
+                    cycles = excluded.cycles,
+                    last_status = excluded.last_status,
+                    worst_status = excluded.worst_status,
+                    violation_cycles = excluded.violation_cycles,
+                    items_json = excluded.items_json,
+                    ended = excluded.ended,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    track["uid"],
+                    camera.get("id"),
+                    camera.get("user_id"),
+                    f"Chef {track['id']}",
+                    datetime.fromtimestamp(first).strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.fromtimestamp(last).strftime("%Y-%m-%d %H:%M:%S"),
+                    round(max(0.0, last - first), 1),
+                    int(track.get("cycles") or 0),
+                    track.get("status") or "UNKNOWN",
+                    worst,
+                    int(counts.get("VIOLATION") or 0),
+                    json.dumps(items),
+                    1 if ended else 0,
+                    stamp,
+                ),
+                fetch=None,
+            )
+        except Exception as exc:
+            print(f"Could not save chef session {track.get('uid')}: {exc}")
+
+
+def draw_overlay(frame, drawings, person_reports, objects=None, footer=None):
+    """Draw banner, boxes and labels. Sizes scale with the frame width so the
+    text stays readable on 640px webcams and 1280px kitchen cameras alike."""
+    height, width = frame.shape[:2]
+    scale = max(0.75, min(1.6, width / 960.0))
     chefs = len(person_reports)
     clear = sum(1 for row in person_reports if row.get("status") == "COMPLIANT")
     pending = sum(1 for row in person_reports if row.get("status") == "PENDING")
@@ -1504,44 +2123,62 @@ def draw_overlay(frame, drawings, person_reports):
     if chefs == 0:
         banner = "Kitchen SOP: no chef in view"
         color = STATUS_COLORS["UNKNOWN"]
-    elif not problems and pending == 0:
-        banner = f"Kitchen SOP: {chefs} chef{'s' if chefs != 1 else ''} COMPLIANT"
-        color = STATUS_COLORS["COMPLIANT"]
-    elif not problems:
-        banner = f"Kitchen SOP: {pending} pending · {clear} clear"
-        color = STATUS_COLORS["PENDING"]
-    else:
+    elif problems:
         bits = []
         for row in problems[:3]:
-            issues = []
-            if row.get("missing_cap"):
-                issues.append("Net Cap")
-            if row.get("missing_gloves"):
-                issues.append("gloves")
+            issues = [PPE_ITEMS[key]["label"] for key in row.get("missing", ())]
             bits.append(f"{row['label']} missing {' & '.join(issues) or 'PPE'}")
-        banner = " · ".join(bits)
+        banner = " | ".join(bits)
         if len(problems) > 3:
-            banner += f" · +{len(problems) - 3} more"
+            banner += f" | +{len(problems) - 3} more"
         color = STATUS_COLORS["VIOLATION"]
-    cv2.rectangle(frame, (0, 0), (frame.shape[1], 40), color, -1)
-    cv2.putText(frame, banner[:90], (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
+    elif pending:
+        banner = f"Kitchen SOP: {pending} pending, {clear} clear"
+        color = STATUS_COLORS["PENDING"]
+    elif clear == chefs:
+        banner = f"Kitchen SOP: {chefs} chef{'s' if chefs != 1 else ''} COMPLIANT"
+        color = STATUS_COLORS["COMPLIANT"]
+    else:
+        # Chefs are tracked but no PPE item is both required and detectable.
+        banner = "Kitchen SOP: no PPE checks configured"
+        color = STATUS_COLORS["UNKNOWN"]
 
-    height, width = frame.shape[:2]
+    banner_h = int(44 * scale)
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (width, banner_h), color, -1)
+    cv2.addWeighted(overlay, 0.85, frame, 0.15, 0, frame)
+    cv2.putText(
+        frame,
+        banner[:90],
+        (int(12 * scale), int(30 * scale)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.68 * scale,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    font = 0.5 * scale
+    line_h = int(19 * scale)
     used_label_tops = []
     for drawing in drawings:
         x1, y1, x2, y2 = drawing["box"]
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(width - 1, x2), min(height - 1, y2)
-        thickness = 3 if drawing.get("kind") == "person" else 2
+        kind = drawing.get("kind")
+        thickness = max(2, int(3 * scale)) if kind == "person" else max(1, int(2 * scale))
+        if kind == "bare":
+            # Absence evidence: thin red box so it is obviously not a worn item.
+            thickness = 1
         cv2.rectangle(frame, (x1, y1), (x2, y2), drawing["color"], thickness)
         lines = drawing.get("lines") or []
         if not lines:
             continue
-        label_h = 18 * len(lines) + 8
-        label_w = min(width - 4, max(110, max(len(line) for line in lines) * 9))
-        top = max(44, y1 - label_h - 4)
+        label_h = line_h * len(lines) + int(8 * scale)
+        label_w = min(width - 4, max(int(110 * scale), int(max(len(line) for line in lines) * 9.5 * scale)))
+        top = max(banner_h + 4, y1 - label_h - 4)
         if top + label_h > height - 8:
-            top = max(44, min(height - label_h - 2, y2 + 4))
+            top = max(banner_h + 4, min(height - label_h - 2, y2 + 4))
         for _ in range(6):
             if any(abs(top - other) < label_h - 2 for other in used_label_tops):
                 top = min(height - label_h - 2, top + label_h + 2)
@@ -1549,20 +2186,25 @@ def draw_overlay(frame, drawings, person_reports):
                 break
         used_label_tops.append(top)
         left = min(max(0, x1), max(0, width - label_w - 2))
-        cv2.rectangle(frame, (left, top), (left + label_w, top + label_h), drawing["color"], -1)
-        line_y = top + 16
+        patch = frame[top : top + label_h, left : left + label_w]
+        if patch.size:
+            tint = np.empty_like(patch)
+            tint[:] = drawing["color"]
+            cv2.addWeighted(tint, 0.82, patch, 0.18, 0, patch)
+        line_y = top + line_h - int(3 * scale)
         for text in lines:
             cv2.putText(
                 frame,
                 str(text)[:48],
-                (left + 6, line_y),
+                (left + int(6 * scale), line_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.48,
+                font,
                 (255, 255, 255),
-                1,
+                1 if scale < 1.2 else 2,
                 cv2.LINE_AA,
             )
-            line_y += 18
+            line_y += line_h
+
     stamp = datetime.now().strftime("%H:%M:%S")
     if chefs:
         stamp = f"{stamp}  |  {clear}/{chefs} compliant"
@@ -1570,7 +2212,23 @@ def draw_overlay(frame, drawings, person_reports):
             stamp += f"  |  {pending} pending"
         if problems:
             stamp += f"  |  {len(problems)} violation"
-    cv2.putText(frame, stamp, (12, height - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (240, 240, 240), 1, cv2.LINE_AA)
+    if footer:
+        stamp += f"  |  {footer}"
+    foot_h = int(26 * scale)
+    strip = frame[height - foot_h : height, 0:width]
+    if strip.size:
+        dark = np.zeros_like(strip)
+        cv2.addWeighted(dark, 0.55, strip, 0.45, 0, strip)
+    cv2.putText(
+        frame,
+        stamp[:120],
+        (int(12 * scale), height - int(9 * scale)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46 * scale,
+        (245, 245, 245),
+        1,
+        cv2.LINE_AA,
+    )
     return frame
 
 
@@ -1671,47 +2329,341 @@ def update_camera_health(camera_id, status, message=""):
         )
 
 
+def build_live_summary(camera_id, reports, detections, negatives, objects, active, meta):
+    """JSON-friendly view of one camera's latest detection cycle for the live strip."""
+    detections = detections or {}
+    negatives = negatives or {}
+    items = {}
+    for key, spec in PPE_ITEMS.items():
+        enforced = key in active
+        items[key] = {
+            "label": spec["label"],
+            "icon": spec["icon"],
+            "enforced": enforced,
+            "detected": len(detections.get(key) or []),
+            "bare": len(negatives.get(key) or []),
+            "worn": sum(1 for row in reports if enforced and row.get("items", {}).get(key) is True),
+            "missing": sum(1 for row in reports if key in (row.get("missing") or ())),
+            "pending": sum(
+                1
+                for row in reports
+                if enforced and row.get("items", {}).get(key) is not True and key not in (row.get("missing") or ())
+            ),
+        }
+    return {
+        "camera_id": camera_id,
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "chefs": {
+            "total": len(reports),
+            "compliant": sum(1 for row in reports if row.get("status") == "COMPLIANT"),
+            "pending": sum(1 for row in reports if row.get("status") == "PENDING"),
+            "violation": sum(1 for row in reports if row.get("status") == "VIOLATION"),
+        },
+        "items": items,
+        # Compatibility field for older frontends; object detection is off.
+        "objects": [],
+        "people": [
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "status": row["status"],
+                "items": row.get("items", {}),
+                "missing": row.get("missing", []),
+                "ready": row.get("status") != "PENDING" or bool(row.get("items")),
+            }
+            for row in reports
+        ],
+        "detector": meta,
+    }
+
+
+class DetectionEngine:
+    """One background analyser per camera, shared by every viewer.
+
+    The MJPEG streams only draw the latest result, so the video stays smooth
+    even when the PPE model needs half a second per frame on the CPU.
+    """
+
+    def __init__(self, camera_id):
+        self.camera_id = camera_id
+        self.lock = threading.Lock()
+        self.users = 0
+        self.last_release = time.time()
+        self.running = False
+        self.thread = None
+        self.source = None
+        self.hub = None
+        self.tracker = LineTracker()
+        self.last_log = {}
+        self.last_session_save = 0.0
+        self.result = {
+            "drawings": [],
+            "reports": [],
+            "detections": empty_detections(),
+            "negatives": empty_detections(),
+            "objects": {},
+            "paused": False,
+            "latency_ms": None,
+            "fps": None,
+            "updated": None,
+            "frame_size": None,
+        }
+        self.summary = None
+
+    # -- lifecycle ---------------------------------------------------------
+    def start(self):
+        with self.lock:
+            self.users += 1
+            self.running = True
+            alive = self.thread is not None and self.thread.is_alive()
+            if not alive:
+                self.thread = threading.Thread(target=self._loop, daemon=True, name=f"detect-cam-{self.camera_id}")
+                self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            self.users = max(0, self.users - 1)
+            self.last_release = time.time()
+
+    def _should_run(self):
+        with self.lock:
+            if not self.running:
+                return False
+            if self.users > 0:
+                return True
+            return (time.time() - self.last_release) < ENGINE_IDLE_SECONDS
+
+    def shutdown(self):
+        with self.lock:
+            self.running = False
+            self.users = 0
+
+    # -- results -----------------------------------------------------------
+    def snapshot(self):
+        with self.lock:
+            return dict(self.result)
+
+    def live_summary(self):
+        with self.lock:
+            return dict(self.summary) if self.summary else None
+
+    def current_hub(self):
+        with self.lock:
+            return self.hub, self.source
+
+    def _publish(self, **fields):
+        with self.lock:
+            self.result.update(fields)
+            self.summary = build_live_summary(
+                self.camera_id,
+                self.result["reports"],
+                self.result["detections"],
+                self.result["negatives"],
+                self.result["objects"],
+                active_ppe_items(),
+                {
+                    "paused": self.result["paused"],
+                    "latency_ms": self.result["latency_ms"],
+                    "fps": self.result["fps"],
+                    "updated": self.result["updated"],
+                    "frame_size": self.result["frame_size"],
+                    "person_model": PERSON_MODEL_PATH.name if person_model is not None else None,
+                    "ppe_model": PPE_MODEL_PATH.name if ppe_model is not None else None,
+                    "ppe_models": [entry["path"].name for entry in iter_ppe_models()],
+                    "ppe_items": ppe_class_map(),
+                    "ppe_imgsz": PPE_IMGSZ,
+                },
+            )
+
+    def _switch_source(self, source):
+        hub, old = self.current_hub()
+        if old is not None:
+            release_hub(old)
+        save_chef_sessions(get_camera(self.camera_id), self.tracker.close_all(), ended=True)
+        new_hub = acquire_hub(source) if source is not None else None
+        with self.lock:
+            self.hub = new_hub
+            self.source = source
+            self.tracker = LineTracker()
+            self.last_log = {}
+
+    def _persist_sessions(self, camera, now, force=False):
+        finished = self.tracker.drain_finished()
+        if finished:
+            save_chef_sessions(camera, finished, ended=True)
+        if force or now - self.last_session_save >= SESSION_SAVE_SECONDS:
+            self.last_session_save = now
+            save_chef_sessions(camera, [t for t in self.tracker.tracks if t.get("confirmed")], ended=False)
+
+    # -- worker ------------------------------------------------------------
+    def _loop(self):
+        camera = None
+        cycle = 0
+        fps_window = []
+        try:
+            while self._should_run():
+                if camera is None or cycle % 20 == 0:
+                    camera = get_camera(self.camera_id)
+                if not camera or not camera.get("enabled"):
+                    if self.source is not None:
+                        self._switch_source(None)
+                    self._publish(drawings=[], reports=[], detections=empty_detections(), negatives=empty_detections(), objects={}, paused=False)
+                    time.sleep(0.5)
+                    cycle += 1
+                    continue
+                source, error = build_source(camera)
+                if error or source is None:
+                    if self.source is not None:
+                        self._switch_source(None)
+                    time.sleep(0.5)
+                    cycle += 1
+                    continue
+                if source != self.source:
+                    self._switch_source(source)
+                hub, _ = self.current_hub()
+                frame = hub.latest() if hub is not None else None
+                if frame is None:
+                    time.sleep(0.1)
+                    cycle += 1
+                    continue
+                frame = fit_width(frame)
+                cycle += 1
+                if camera.get("detection_paused"):
+                    self._publish(drawings=[], reports=[], detections=empty_detections(), negatives=empty_detections(), objects={}, paused=True, frame_size=list(frame.shape[:2]))
+                    time.sleep(0.2)
+                    continue
+                started = time.perf_counter()
+                try:
+                    found = raw_detect(frame)
+                    drawings, reports = self.tracker.update(
+                        found["people"],
+                        found["detections"],
+                        person_confs=found["person_confs"],
+                        negatives=found["negatives"],
+                    )
+                except Exception as exc:
+                    print(f"Detection failed on camera {self.camera_id}: {exc}")
+                    time.sleep(0.5)
+                    continue
+                latency = (time.perf_counter() - started) * 1000.0
+                now = time.time()
+                fps_window = [t for t in fps_window if now - t < 5.0] + [now]
+                fps = round(len(fps_window) / 5.0, 1)
+                self._publish(
+                    drawings=drawings,
+                    reports=reports,
+                    detections=found["detections"],
+                    negatives=found["negatives"],
+                    objects=found["objects"],
+                    paused=False,
+                    latency_ms=round(latency, 1),
+                    fps=fps,
+                    updated=now,
+                    frame_size=list(frame.shape[:2]),
+                )
+                self._log_alerts(camera, frame, drawings, reports, found["objects"], now)
+                self._persist_sessions(camera, now)
+                time.sleep(0.005)
+        finally:
+            try:
+                save_chef_sessions(get_camera(self.camera_id), self.tracker.close_all(), ended=True)
+            except Exception as exc:
+                print(f"Could not close chef sessions for camera {self.camera_id}: {exc}")
+            hub, source = self.current_hub()
+            if source is not None:
+                release_hub(source)
+            with self.lock:
+                self.hub = None
+                self.source = None
+                self.running = False
+
+    def _log_alerts(self, camera, frame, drawings, reports, objects, now):
+        # Only log confirmed VIOLATION rows; PENDING never creates alerts.
+        due = {}
+        for key in PPE_ITEMS:
+            rows = [row for row in reports if key in row.get("missing", ())]
+            if not rows:
+                self.last_log.pop(key, None)
+            elif now - self.last_log.get(key, 0) >= ALERT_COOLDOWN:
+                due[key] = rows
+        if not due:
+            return
+        snapshot = draw_overlay(frame.copy(), drawings, reports, objects)
+        for key, rows in due.items():
+            names = ", ".join(row["label"] for row in rows[:4])
+            conf = max((row.get("person_conf") or 0.0) for row in rows)
+            record_violation(
+                camera,
+                f"{names}: {PPE_ITEMS[key]['issue']}",
+                chef_label=names,
+                violation_type=PPE_ITEMS[key]["violation"],
+                frame=snapshot,
+                confidence=conf,
+            )
+            self.last_log[key] = now
+
+
+detection_engines = {}
+detection_engines_lock = threading.Lock()
+
+
+def acquire_engine(camera_id):
+    with detection_engines_lock:
+        engine = detection_engines.get(camera_id)
+        if engine is None:
+            engine = DetectionEngine(camera_id)
+            detection_engines[camera_id] = engine
+        engine.start()
+        return engine
+
+
+def release_engine(camera_id):
+    with detection_engines_lock:
+        engine = detection_engines.get(camera_id)
+    if engine is not None:
+        engine.stop()
+
+
+def get_engine(camera_id):
+    with detection_engines_lock:
+        return detection_engines.get(camera_id)
+
+
+def shutdown_engines():
+    with detection_engines_lock:
+        engines = list(detection_engines.values())
+        detection_engines.clear()
+    for engine in engines:
+        engine.shutdown()
+
+
 def generate_frames(camera_id):
+    """MJPEG stream: fresh camera frames with the engine's latest overlay drawn on top."""
+    engine = acquire_engine(camera_id)
     misses = 0
-    frame_index = 0
-    last_log = {}
-    drawings = []
-    person_reports = []
-    tracker = LineTracker()
-    current_source = None
-    hub = None
     camera = None
+    frame_index = 0
     try:
         while True:
             if camera is None or frame_index % 30 == 0:
                 camera = get_camera(camera_id)
             if not camera or not camera.get("enabled"):
                 message = "Camera removed" if not camera else "Camera turned off"
-                if current_source is not None:
-                    release_hub(current_source)
-                    current_source = None
-                    hub = None
                 camera = None
                 yield encode_frame(placeholder(message))
                 time.sleep(1)
+                frame_index += 1
                 continue
-
             source, error = build_source(camera)
             if error or source is None:
                 yield encode_frame(placeholder(error or "Camera is not configured"))
                 time.sleep(1)
+                frame_index += 1
                 continue
 
-            if source != current_source:
-                if current_source is not None:
-                    release_hub(current_source)
-                current_source = source
-                hub = acquire_hub(source)
-                tracker = LineTracker()
-                last_log = {}
-
+            hub, _ = engine.current_hub()
             frame = hub.latest() if hub is not None else None
-            health = hub.health() if hub is not None else {"status": "OFFLINE", "message": "No hub"}
+            health = hub.health() if hub is not None else {"status": "CONNECTING", "message": "Starting analyser"}
             if frame_index % 40 == 0:
                 update_camera_health(camera_id, health.get("status") or "UNKNOWN", health.get("message") or "")
             if frame is None:
@@ -1720,14 +2672,14 @@ def generate_frames(camera_id):
                 message = health.get("message") or ("Camera offline" if misses > 15 else "Waiting for video")
                 yield encode_frame(placeholder(f"{status}: {message}"))
                 time.sleep(0.25)
+                frame_index += 1
                 continue
 
             misses = 0
-            frame = fit_width(frame)
             frame_index += 1
-            paused = bool(camera.get("detection_paused"))
-            if paused:
-                drawings, person_reports = [], []
+            frame = fit_width(frame)
+            result = engine.snapshot()
+            if result.get("paused"):
                 cv2.putText(
                     frame,
                     "Detection paused",
@@ -1738,61 +2690,16 @@ def generate_frames(camera_id):
                     2,
                     cv2.LINE_AA,
                 )
-            elif frame_index % DETECT_STRIDE == 0:
-                try:
-                    people, headwear, gloves, person_confs = raw_detect(frame)
-                    drawings, person_reports = tracker.update(
-                        people, headwear, gloves, person_confs=person_confs
-                    )
-                except Exception as exc:
-                    print(f"Detection failed: {exc}")
-                now = time.time()
-                # Only log confirmed VIOLATION rows; PENDING never creates alerts.
-                any_cap = [row for row in person_reports if row.get("missing_cap")]
-                any_gloves = [row for row in person_reports if row.get("missing_gloves")]
-                snapshot = None
-                if (any_cap and now - last_log.get("cap", 0) >= ALERT_COOLDOWN) or (
-                    any_gloves and now - last_log.get("gloves", 0) >= ALERT_COOLDOWN
-                ):
-                    snapshot = draw_overlay(frame.copy(), drawings, person_reports)
-                if any_cap:
-                    key = "cap"
-                    if now - last_log.get(key, 0) >= ALERT_COOLDOWN:
-                        names = ", ".join(row["label"] for row in any_cap[:4])
-                        conf = max((row.get("person_conf") or 0.0) for row in any_cap)
-                        record_violation(
-                            camera,
-                            f"{names}: missing Net Cap (Hairnet)",
-                            chef_label=names,
-                            violation_type="missing_net_cap",
-                            frame=snapshot,
-                            confidence=conf,
-                        )
-                        last_log[key] = now
-                else:
-                    last_log.pop("cap", None)
-                if any_gloves:
-                    key = "gloves"
-                    if now - last_log.get(key, 0) >= ALERT_COOLDOWN:
-                        names = ", ".join(row["label"] for row in any_gloves[:4])
-                        conf = max((row.get("person_conf") or 0.0) for row in any_gloves)
-                        record_violation(
-                            camera,
-                            f"{names}: missing gloves",
-                            chef_label=names,
-                            violation_type="missing_gloves",
-                            frame=snapshot,
-                            confidence=conf,
-                        )
-                        last_log[key] = now
-                else:
-                    last_log.pop("gloves", None)
-
-            yield encode_frame(draw_overlay(frame, drawings, person_reports))
-            time.sleep(0.03)
+                yield encode_frame(frame)
+                time.sleep(0.04)
+                continue
+            footer = None
+            yield encode_frame(
+                draw_overlay(frame, result.get("drawings") or [], result.get("reports") or [], result.get("objects") or {}, footer)
+            )
+            time.sleep(0.04)
     finally:
-        if hub is not None and current_source is not None:
-            release_hub(current_source)
+        release_engine(camera_id)
 
 
 def used_webcam_indexes(owner_id=None):
@@ -2019,9 +2926,8 @@ def dashboard():
         enabled_count=stats["enabled_cameras"],
         violations_today=stats["breaches_today"],
         alerts=recent_alerts(),
-        vision_ready=person_model is not None and ppe_model is not None,
+        vision_ready=person_model is not None and bool(iter_ppe_models()),
         stations=KITCHEN_STATIONS,
-        ppe_capabilities=MODEL_PPE_CAPABILITIES,
     )
 
 
@@ -2078,6 +2984,27 @@ def stream(camera_id):
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     return response
+
+
+@app.route("/api/cameras/<int:camera_id>/live")
+@login_required
+def camera_live_api(camera_id):
+    """Latest detection summary for one camera (what the live strip shows)."""
+    camera = get_camera(camera_id)
+    if not camera or not can_access(camera):
+        abort(404)
+    engine = get_engine(camera_id)
+    summary = engine.live_summary() if engine is not None else None
+    if not camera.get("enabled"):
+        return jsonify({"camera_id": camera_id, "available": False, "reason": "Camera turned off"})
+    if summary is None:
+        return jsonify({"camera_id": camera_id, "available": False, "reason": "Analyser starting"})
+    summary["available"] = True
+    summary["health"] = camera.get("health_status") or "UNKNOWN"
+    if g.user["role"] != "admin":
+        # Detector internals (timings, weight files) are for admins only.
+        summary["detector"] = {"paused": bool((summary.get("detector") or {}).get("paused"))}
+    return jsonify(summary)
 
 
 @app.route("/api/alerts")
@@ -2534,7 +3461,9 @@ def get_global_sop_rules():
 @login_required
 def analytics_page():
     data = analytics_payload()
-    return render_template("analytics.html", data=data, ppe_capabilities=MODEL_PPE_CAPABILITIES)
+    for row in data["by_type"]:
+        row["label"] = VIOLATION_LABELS.get(row["kind"], "General" if row["kind"] == "general" else row["kind"])
+    return render_template("analytics.html", data=data)
 
 
 @app.route("/sop-rules", methods=["GET", "POST"])
@@ -2543,11 +3472,7 @@ def sop_rules_page():
     global VIOLATION_STREAK, CLEAR_STREAK, PERSON_CONF, PPE_CONF
     rules = get_global_sop_rules()
     if request.method == "POST":
-        require_net_cap = 1 if request.form.get("require_net_cap") else 0
-        require_gloves = 1 if request.form.get("require_gloves") else 0
-        # Apron / mask can be stored as desired, but detection stays NOT CONFIGURED until model supports them.
-        require_apron = 1 if request.form.get("require_apron") else 0
-        require_face_mask = 1 if request.form.get("require_face_mask") else 0
+        required = {key: 1 if request.form.get(meta["rule"]) else 0 for key, meta in PPE_ITEMS.items()}
         try:
             confirm = max(2, min(30, int(request.form.get("violation_confirm_frames") or VIOLATION_STREAK)))
             recovery = max(1, min(20, int(request.form.get("recovery_frames") or CLEAR_STREAK)))
@@ -2558,6 +3483,17 @@ def sop_rules_page():
             return redirect(url_for("sop_rules_page"))
         min_person = max(0.1, min(0.95, min_person))
         min_ppe = max(0.1, min(0.95, min_ppe))
+        values = (
+            required["net_cap"],
+            required["gloves"],
+            required["apron"],
+            required["face_mask"],
+            confirm,
+            recovery,
+            min_person,
+            min_ppe,
+            now_text(),
+        )
         if rules:
             db_execute(
                 """
@@ -2567,18 +3503,7 @@ def sop_rules_page():
                     updated_at=?
                 WHERE id=?
                 """,
-                (
-                    require_net_cap,
-                    require_gloves,
-                    require_apron,
-                    require_face_mask,
-                    confirm,
-                    recovery,
-                    min_person,
-                    min_ppe,
-                    now_text(),
-                    rules["id"],
-                ),
+                (*values, rules["id"]),
                 fetch=None,
             )
         else:
@@ -2589,32 +3514,30 @@ def sop_rules_page():
                     violation_confirm_frames, recovery_frames, min_person_conf, min_ppe_conf, updated_at
                 ) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    require_net_cap,
-                    require_gloves,
-                    require_apron,
-                    require_face_mask,
-                    confirm,
-                    recovery,
-                    min_person,
-                    min_ppe,
-                    now_text(),
-                ),
+                values,
                 fetch=None,
             )
-        # Apply supported thresholds live for this process.
+        # Apply to the running process: thresholds and which items are required.
         VIOLATION_STREAK = confirm
         CLEAR_STREAK = recovery
         PERSON_CONF = min_person
         PPE_CONF = min_ppe
-        flash("SOP rules updated. Apron/mask stay NOT CONFIGURED until the PPE model supports them.", "ok")
+        for key in PPE_ITEMS:
+            SOP_REQUIRED[key] = bool(required[key])
+        detectable = ppe_class_map()
+        not_configured = [PPE_ITEMS[key]["label"] for key in PPE_ITEMS if required[key] and key not in detectable]
+        if not_configured:
+            flash(
+                "SOP rules updated. Not enforced yet (the loaded PPE model has no class for them): "
+                + ", ".join(not_configured)
+                + ".",
+                "ok",
+            )
+        else:
+            flash("SOP rules updated. Every required item is checked by the loaded PPE model.", "ok")
         return redirect(url_for("sop_rules_page"))
     rules = get_global_sop_rules() or {}
-    return render_template(
-        "sop_rules.html",
-        rules=rules,
-        ppe_capabilities=MODEL_PPE_CAPABILITIES,
-    )
+    return render_template("sop_rules.html", rules=rules)
 
 
 def parse_breach_filters():
@@ -2628,10 +3551,7 @@ def parse_breach_filters():
     }
     if filters["status"] and filters["status"] not in {"NEW", "ACKNOWLEDGED", "RESOLVED"}:
         filters["status"] = ""
-    if filters["violation_type"] and filters["violation_type"] not in {
-        "missing_net_cap",
-        "missing_gloves",
-    }:
+    if filters["violation_type"] and filters["violation_type"] not in VIOLATION_LABELS:
         filters["violation_type"] = ""
     return filters
 
@@ -2656,15 +3576,8 @@ def breaches_page():
         cameras=cameras,
         counts=counts,
         statuses=("NEW", "ACKNOWLEDGED", "RESOLVED"),
-        violation_types=(
-            ("", "All types"),
-            ("missing_net_cap", "Missing Net Cap"),
-            ("missing_gloves", "Missing gloves"),
-        ),
-        type_labels={
-            "missing_net_cap": "Missing Net Cap",
-            "missing_gloves": "Missing gloves",
-        },
+        violation_types=(("", "All types"), *VIOLATION_LABELS.items()),
+        type_labels=VIOLATION_LABELS,
     )
 
 
@@ -2927,10 +3840,14 @@ def apply_sop_rules_from_db():
     CLEAR_STREAK = int(rules.get("recovery_frames") or CLEAR_STREAK)
     PERSON_CONF = float(rules.get("min_person_conf") or PERSON_CONF)
     PPE_CONF = float(rules.get("min_ppe_conf") or PPE_CONF)
+    for key, meta in PPE_ITEMS.items():
+        SOP_REQUIRED[key] = bool(rules.get(meta["rule"]))
+
 
 apply_sop_rules_from_db()
 
 
+atexit.register(shutdown_engines)
 atexit.register(shutdown_frame_hubs)
 
 if __name__ == "__main__":
@@ -2940,4 +3857,5 @@ if __name__ == "__main__":
     try:
         app.run(host="0.0.0.0", port=5000, debug=False, threaded=True, use_reloader=False)
     finally:
+        shutdown_engines()
         shutdown_frame_hubs()
