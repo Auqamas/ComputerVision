@@ -434,14 +434,14 @@ def test_chef_id_survives_brief_disappearance(monkeypatch, all_required):
 
 
 def test_empty_room_shows_no_ghost_chefs(monkeypatch, all_required):
-    """After the chef leaves, the box disappears within TRACK_SHOW_SECONDS."""
+    """The box disappears immediately, but the ID is remembered internally."""
     use_model(monkeypatch, TWO_CLASS)
     clock = {"t": 5_000.0}
     monkeypatch.setattr(sop.time, "time", lambda: clock["t"])
     people = [(10, 10, 110, 310)]
     tracker = sop.LineTracker()
     assert run_frames(tracker, people, full_kit(people[0]))
-    clock["t"] += sop.TRACK_SHOW_SECONDS + 0.1
+    clock["t"] += 0.1
     drawings, reports = tracker.update([], {}, person_confs=[])
     assert reports == []
     assert not any(d["kind"] == "person" for d in drawings)
@@ -452,6 +452,116 @@ def test_empty_room_shows_no_ghost_chefs(monkeypatch, all_required):
     assert tracker.tracks == []
     finished = tracker.drain_finished()
     assert len(finished) == 1 and finished[0]["uid"]
+
+
+def test_recheck_respects_admin_frame_thresholds(monkeypatch, all_required):
+    use_model(monkeypatch, TWO_CLASS)
+    monkeypatch.setattr(sop, "CLEAR_STREAK", 8)
+    monkeypatch.setattr(sop, "VIOLATION_STREAK", 9)
+    clock = {"t": 1_000.0}
+    monkeypatch.setattr(sop.time, "time", lambda: clock["t"])
+    people = [(10, 10, 110, 310)]
+    kit = full_kit(people[0])
+    tracker = sop.LineTracker()
+    absent = dict(kit, gloves=[])
+    assert run_frames(tracker, people, kit)[1]["status"] == "COMPLIANT"
+    clock["t"] += sop.PPE_RECHECK_SECONDS + 0.1
+    assert run_frames(tracker, people, absent, frames=8)[1]["status"] == "COMPLIANT"
+    assert run_frames(tracker, people, absent, frames=1)[1]["status"] == "VIOLATION"
+    clock["t"] += sop.PPE_RECHECK_SECONDS + 0.1
+    assert run_frames(tracker, people, kit, frames=8)[1]["status"] == "COMPLIANT"
+
+
+def test_new_policy_requires_new_ppe_evidence(monkeypatch, all_required):
+    use_model(monkeypatch, TWO_CLASS)
+    monkeypatch.setitem(sop.SOP_REQUIRED, "gloves", False)
+    people = [(10, 10, 110, 310)]
+    kit = full_kit(people[0])
+    tracker = sop.LineTracker()
+    assert run_frames(tracker, people, kit)[1]["status"] == "COMPLIANT"
+    monkeypatch.setitem(sop.SOP_REQUIRED, "gloves", True)
+    first = run_frames(tracker, people, kit, frames=1)[1]
+    assert first["status"] == "PENDING" and not first["missing"]
+    assert run_frames(tracker, people, kit)[1]["status"] == "COMPLIANT"
+
+
+def test_reappearing_after_track_expiry_gets_new_id(monkeypatch, all_required):
+    use_model(monkeypatch, TWO_CLASS)
+    clock = {"t": 1_000.0}
+    monkeypatch.setattr(sop.time, "time", lambda: clock["t"])
+    people = [(10, 10, 110, 310)]
+    tracker = sop.LineTracker()
+    assert run_frames(tracker, people, full_kit(people[0]))[1]["status"] == "COMPLIANT"
+    clock["t"] += sop.TRACK_KEEP_SECONDS + 0.1
+    assert list(run_frames(tracker, people, full_kit(people[0]))) == [2]
+    assert [row["id"] for row in tracker.drain_finished()] == [1]
+
+
+def test_auxiliary_uses_only_unclaimed_ppe_classes():
+    auxiliary = FakeModel("Mask", "NO-Mask", "Gloves", "NO-Gloves", "Vest")
+    entry = sop._ppe_entry(Path("aux.pt"), auxiliary, exclude_items={"gloves": "Glove"})
+    assert entry["class_ids"] == [0, 1]
+    assert entry["items"] == {"face_mask": "Mask"}
+    assert entry["absences"] == {"face_mask": "NO-Mask"}
+
+
+@pytest.mark.parametrize("pause_during_inference", [False, True])
+def test_detector_processes_only_new_captures(monkeypatch, all_required, pause_during_inference):
+    import numpy as np
+
+    use_model(monkeypatch, TWO_CLASS)
+    camera = {"id": 42, "enabled": True}
+    engine = sop.DetectionEngine(camera["id"])
+    hub = sop.FrameHub(0)
+    hub.frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    hub.frame_sequence = 1
+    hub.captured_at = 10.0
+    clock = {"t": 10.0}
+    monkeypatch.setattr(sop.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(sop.time, "sleep", lambda _: None)
+    monkeypatch.setattr(sop, "person_model", object())
+    monkeypatch.setattr(sop, "get_camera", lambda _: camera)
+    monkeypatch.setattr(sop, "build_source", lambda _: (0, None))
+    monkeypatch.setattr(sop, "acquire_hub", lambda _: hub)
+    monkeypatch.setattr(sop, "release_hub", lambda _: None)
+    monkeypatch.setattr(sop, "save_chef_sessions", lambda *args, **kwargs: None)
+    checks = iter([True] * 4 + [False])
+    calls = []
+    alerts = []
+
+    def detect(frame):
+        calls.append(frame)
+        if pause_during_inference:
+            camera["detection_paused"] = True
+        return {"people": [], "person_confs": [], "detections": {}, "negatives": {}, "objects": {}}
+
+    monkeypatch.setattr(engine, "_should_run", lambda: next(checks))
+    monkeypatch.setattr(engine, "_log_alerts", lambda *args: alerts.append(args))
+    monkeypatch.setattr(sop, "raw_detect", detect)
+    engine._loop()
+    assert len(calls) == 1
+    assert len(alerts) == (0 if pause_during_inference else 1)
+    assert hub.latest_sample(after=1) == (1, None)
+    clock["t"] += sop.FRAME_STALE_SECONDS + 0.1
+    assert hub.latest_sample() == (None, None)
+    assert engine.live_summary()["available"] is False
+
+
+def test_new_chef_alert_is_not_suppressed_by_previous_chef(monkeypatch):
+    import numpy as np
+
+    engine = sop.DetectionEngine(42)
+    engine.tracker.tracks = [{"uid": "first"}, {"uid": "second"}]
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    alerts = []
+    monkeypatch.setattr(sop, "draw_overlay", lambda frame, *_: frame)
+    monkeypatch.setattr(sop, "record_violation", lambda *args, **kw: alerts.append(kw["chef_label"]))
+    first = {"uid": "first", "label": "Chef 1", "status": "VIOLATION", "missing": ["gloves"]}
+    second = dict(first, uid="second", label="Chef 2")
+    engine._log_alerts({}, frame, [], [first], {}, 100)
+    engine._log_alerts({}, frame, [], [first, second], {}, 101)
+    engine._log_alerts({}, frame, [], [first, second], {}, 102)
+    assert alerts == ["Chef 1", "Chef 2"]
 
 
 def test_unconfirmed_noise_box_is_dropped_fast(monkeypatch, all_required):
@@ -561,6 +671,7 @@ def test_schema_migrated():
     alert_cols = {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}
     rule_cols = {row[1] for row in conn.execute("PRAGMA table_info(sop_rules)")}
     versions = [row[0] for row in conn.execute("SELECT version FROM schema_version")]
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     conn.close()
     assert "health_status" in cam_cols
     assert "detection_paused" in cam_cols
@@ -568,7 +679,6 @@ def test_schema_migrated():
     assert "status" in alert_cols
     assert {"require_net_cap", "require_gloves", "require_apron", "require_face_mask"} <= rule_cols
     assert max(versions) >= 7
-    tables = {row[0] for row in sqlite3.connect(sop.DB_PATH).execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "chef_sessions" in tables
 
 

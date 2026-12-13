@@ -355,15 +355,14 @@ const LIVE_ICONS = {
 };
 
 function iconSvg(name) {
-    const body = LIVE_ICONS[name];
-    if (!body) return "";
-    return `<svg viewBox="0 0 24 24" aria-hidden="true">${body}</svg>`;
+    if (!Object.hasOwn(LIVE_ICONS, name)) return "";
+    return `<svg viewBox="0 0 24 24" aria-hidden="true">${LIVE_ICONS[name]}</svg>`;
 }
 
 // Live detection strip: icon and count chips under each camera, fed by /api/cameras/<id>/live.
 function liveChip(name, count, title, tone) {
     const cls = tone ? ` ${tone}` : "";
-    return `<span class="live-chip${cls}" title="${esc(title)}"><span class="live-icon">${iconSvg(name)}</span><span class="live-count">${esc(count)}</span><span class="live-label">${esc(title)}</span></span>`;
+    return `<span class="live-chip${cls}" role="img" aria-label="${esc(`${title}: ${count}`)}" title="${esc(title)}"><span class="live-icon">${iconSvg(name)}</span><span class="live-count">${esc(count)}</span><span class="live-label">${esc(title)}</span></span>`;
 }
 
 function liveNote(name, text, tone) {
@@ -378,23 +377,28 @@ function renderLiveStrip(root, data) {
     const compact = root.dataset.liveMode === "compact";
     if (!chips) return;
 
-    if (!data || data.available === false) {
-        chips.innerHTML = liveNote("clock", data?.reason || "No detection data", "muted");
+    if (!data || data.available === false || data.detector?.paused) {
+        chips.innerHTML = data?.detector?.paused
+            ? liveNote("pause", "Detection paused", "warn")
+            : liveNote("clock", data?.reason || "No detection data", "muted");
         if (people) people.hidden = true;
         if (meta) meta.textContent = "";
         return;
     }
 
     const chefs = data.chefs || {};
+    const unchecked = Object.values(data.items || {})
+        .filter((item) => item.required && item.supported === false)
+        .map((item) => item.label);
     const parts = [];
     parts.push(liveChip("chefs", chefs.total ?? 0, "Chefs in view", chefs.total ? "" : "muted"));
-    parts.push(liveChip("check", chefs.compliant ?? 0, "Compliant", chefs.compliant ? "good" : "muted"));
+    parts.push(liveChip("check", chefs.compliant ?? 0, unchecked.length ? "Compliant (checked items)" : "Compliant", chefs.compliant ? "good" : "muted"));
     parts.push(liveChip("alert", chefs.violation ?? 0, "Violation", chefs.violation ? "bad" : "muted"));
     if (!compact || chefs.pending) {
         parts.push(liveChip("clock", chefs.pending ?? 0, "Still checking", chefs.pending ? "warn" : "muted"));
     }
 
-    Object.values(data.items || {}).forEach((item) => {
+    Object.entries(data.items || {}).forEach(([key, item]) => {
         if (!item.enforced && !item.detected && !item.bare) return;
         const seen = item.detected;
         const title = item.enforced
@@ -404,11 +408,11 @@ function renderLiveStrip(root, data) {
         if (item.missing) tone = "bad";
         else if (item.worn || seen) tone = "good";
         const count = item.enforced ? `${item.worn}/${chefs.total ?? 0}` : seen;
-        parts.push(liveChip(item.icon, count, title, tone));
+        parts.push(liveChip(key, count, title, tone));
     });
 
-    if (data.detector?.paused) {
-        parts.unshift(liveNote("pause", "Detection paused", "warn"));
+    if (unchecked.length) {
+        parts.push(liveNote("alert", `Not checked: ${unchecked.join(", ")}`, "warn"));
     }
     chips.innerHTML = parts.join("");
 
@@ -422,7 +426,9 @@ function renderLiveStrip(root, data) {
                     .map(([key, item]) => {
                         const state = person.items?.[key];
                         const mark = state === true ? "check" : (person.missing || []).includes(key) ? "x" : "clock";
-                        return `<span class="live-item" title="${esc(item.label)}"><span class="live-icon">${iconSvg(item.icon)}</span><span class="live-mark ${mark}">${iconSvg(mark)}</span></span>`;
+                        const stateLabel = mark === "check" ? "worn" : mark === "x" ? "missing" : "checking";
+                        const label = esc(`${item.label}: ${stateLabel}`);
+                        return `<span class="live-item" role="img" aria-label="${label}" title="${label}"><span class="live-icon">${iconSvg(key)}</span><span class="live-icon live-mark ${mark}">${iconSvg(mark)}</span></span>`;
                     }).join("");
                 if (person.ready === false) {
                     return `<li class="status-pending">

@@ -37,7 +37,7 @@
         </div>
         <ul class="legend">
             <li><i class="swatch breach"></i> VIOLATION — a required item is missing</li>
-            <li><i class="swatch ok"></i> COMPLIANT — PPE saved for this chef; rechecked every 3s</li>
+            <li><i class="swatch ok"></i> COMPLIANT — all checked items detected; rechecked on fresh frames</li>
             {% for key, item in ppe_items.items() %}
                 {% set cap = ppe_capabilities[key] %}
                 <li>

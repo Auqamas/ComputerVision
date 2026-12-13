@@ -1,101 +1,73 @@
 # Kitchen SOP Compliance Monitoring System
 
-University Computer Vision project for live kitchen PPE compliance monitoring.
+A university computer vision project that monitors hairnets, gloves, aprons, and face masks
+on live kitchen cameras. It uses Flask, OpenCV, YOLOv8 and SQLite. Staff can watch the live
+camera wall and review confirmed incidents; administrators can configure cameras, PPE rules
+and accounts.
 
-**Kitchen SOP items**
+## Run the submission on Windows
 
-The app can enforce four items per chef: **Net Cap (hairnet), Gloves, Apron, Face Mask**. An item is
-checked only when the loaded PPE weights contain a class for it; otherwise it is shown as
-**not configured**.
-
-| PPE weights | Net Cap | Gloves | Apron | Face Mask |
-|-------------|---------|--------|-------|-----------|
-| **Live ensemble (default)** | `kitchen_sop_ppe.pt` (Khawla) | `kitchen_sop_ppe.pt` (Khawla) | `models/hf_apron_best.pt` | `models/hf_safetyvision_v2_best.pt` |
-| `noheadcapmissingdataset.pt` alone (legacy fallback) | Detected | Detected | Not configured | Not configured |
-| Single 4-class file from `train_ppe_model.py` / Colab | Depends on the dataset — replaces the auxiliaries when present | | | |
-
-The fourth SOP item is **Face Mask**. The app merges boxes from every loaded weight file; an item is
-only enforced when a class for it is present. Author-reported metrics (not measured on your kitchen
-video): Khawla gloves/hairnet mAP50 ≈ 0.973; SafetyVision overall mAP50 ≈ 0.787 (mask precision is
-weaker). Set `PPE_AUX_MODELS=-` to disable auxiliaries, or a `;`-separated path list to override them.
-
-## Stack
-
-- Python 3.12+, Flask, OpenCV, Ultralytics YOLOv8, SQLite
-- Chef/person model: `yolov8n.pt`, restricted to its `person` class. Non-wearable COCO classes
-  such as knife, bowl, cup and phone are disabled.
-- PPE model: `models/kitchen_sop_ppe.pt` if it exists, otherwise `noheadcapmissingdataset.pt`
-  (override with the `PPE_MODEL_PATH` environment variable; `PPE_IMGSZ=480` trades some accuracy for
-  ~35 % faster CPU inference)
-- One background `DetectionEngine` per camera runs the models; viewers only draw its latest result,
-  so streams stay smooth on a CPU. The strip under each camera (`/api/cameras/<id>/live`) shows
-  chefs, compliant/violation counts and only the four PPE items as Icon: (worn/total), refreshed
-  every second.
-
-## Training the 4-item PPE model
+Extract the ZIP, open PowerShell in `Kitchen-SOP`, and use Python 3.12:
 
 ```powershell
-# Roboflow Universe dataset with mask / apron / gloves / hairnet (needs a free Roboflow API key)
-$env:ROBOFLOW_API_KEY = "<your key>"
-python train_ppe_model.py --roboflow sahanaworkspace/kitchen_ppe-zwcwd/1
-
-# or a YOLOv8-format ZIP downloaded in the browser, or an unpacked dataset
-python train_ppe_model.py --zip D:\Downloads\kitchen_ppe.zip
-python train_ppe_model.py --data D:\datasets\kitchen_ppe\data.yaml
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe setup_models.py
+.\.venv\Scripts\python.exe verify_demo.py
+.\.venv\Scripts\python.exe app.py
 ```
 
-Useful options: `--epochs 30`, `--imgsz 640`, `--fraction 0.1` (train on 10% of the images),
-`--resume` (continue an interrupted run), `--min-map50 0.5` (weights below this are not installed).
+Open [http://127.0.0.1:5000](http://127.0.0.1:5000). A fresh local database starts with
+`admin` / `Admin@1234`; change it in Account or use the bootstrap settings in `.env.example`
+before the first run. Existing accounts, cameras and history are not reset. The first
+dependency and model installs need internet; once installed, a local webcam works offline.
+Model downloads total about 169 MB. Run setup before the demo if the venue has unreliable internet.
 
-This machine has no CUDA GPU, so local training runs on the CPU: about 6 s per batch of 16 at 640 px,
-roughly 4 hours per epoch on the full 42k-image dataset.
+## Demonstrate the application
 
-**Recommended: train on a free Colab GPU.** Upload `colab_train_ppe_model.ipynb` at
-[colab.research.google.com](https://colab.research.google.com) (File > Upload notebook), choose
-Runtime > Change runtime type > T4 GPU, then Runtime > Run all. It runs the same `train_ppe_model.py`,
-keeps checkpoints in Google Drive so a disconnect can be resumed, and downloads
-`kitchen_sop_ppe_model.zip`. Unzip both files into `models\` in this folder and restart the app.
+1. In **Camera setup**, add a webcam (device `0` is often the built-in camera) or enter an IP stream.
+2. Open **Live cameras**, then open the individual camera. Frame the chef so their head, torso
+   and hands are visible. In **SOP rules**, confirm that all four items say **Checked live**.
+3. Hold still long enough for the first check. Show one required item being removed and put
+   back, allowing several detector cycles in each state. Repeat with a second chef to demonstrate
+   that tracking and alerts are independent.
+4. Open **Breaches** to review evidence, acknowledge or resolve an incident, or export the CSV.
+   The app needs an open live stream to analyse that camera.
 
-## Quick start (Windows)
+## Model sources
 
-```powershell
-cd "D:\Xelpr\Computer Vision"
-python -m pip install -r requirements.txt
-python app.py
-```
+- Person: [Ultralytics YOLOv8n](https://github.com/ultralytics/assets/releases/tag/v8.3.0).
+- Net cap and gloves: [KhawlaQuraan Hairnet/Gloves v3](https://huggingface.co/KhawlaQuraan/hairnet-gloves-yolov8-finetuned-v3).
+- Apron: [Yasir-Bhatti Apron Detector](https://huggingface.co/Yasir-Bhatti/apron-detector).
+- Face mask: [SafetyVision v2](https://huggingface.co/ayushgupta7777/safetyvision-yolov8).
 
-Open `http://127.0.0.1:5000`
+`setup_models.py` downloads pinned versions, verifies SHA-256, and preserves any different local
+checkpoint instead of replacing it. The source ZIP does not redistribute checkpoints; two of
+the upstream repositories do not specify a license on their model pages. The app runs these
+specialists together; it does not claim to have trained a unified four-class model. `PPE_MODEL_PATH`
+can point to your own checkpoint, and `PPE_AUX_MODELS` accepts a semicolon-separated path list or `-`
+to disable auxiliaries. An unsupported required item is explicitly marked **Not checked**.
 
-Default first login (change after sign-in):
+## Verification and limits
 
-- Username: `admin`
-- Password: `Admin@1234`
+- `python -m pytest -q` tests compliance logic with simulated boxes in an isolated database.
+- `python verify_demo.py` checks a fresh database, login, page rendering, camera setup, pause/resume,
+  and real CPU inference with the downloaded weights. The sample image is a smoke test, not a PPE benchmark.
+- No labeled, representative kitchen footage was used to measure end-to-end accuracy. The app infers absence
+  from sustained misses as well as model detections of bare hands, uncovered hair or missing gear;
+  occlusion and out-of-frame items can still cause false alerts. Review the evidence before acting.
+  The gloves check can detect a visible glove but does not independently verify both hands are in view.
+- To measure performance at a station, label clips with each item present, absent and occluded.
+  Test individuals and groups, count false and missed alerts separately by item, and measure time to
+  verdict before tuning thresholds. Leave `PPE_IMGSZ` at 640 initially; lowering it can reduce
+  latency but may make small PPE harder to see.
 
-Optional: copy `.env.example` values into your environment. `FLASK_SECRET_KEY` overrides `instance/secret.key`.
+## Training and packaging
 
-## Main pages
+To train your own model, use a labeled YOLO-format dataset with
+`python train_ppe_model.py --data path\to\data.yaml`, or use the included Colab notebook.
+Keep the training and validation footage separate from the clips used for final evaluation.
 
-- `/` — Kitchen floor dashboard (live cameras + stats from DB/live health)
-- `/cameras` — Add webcam / IP / RTSP / HTTP streams, discover, test
-- `/breaches` — Incident desk (acknowledge / resolve / CSV export)
-- `/analytics` — Breach charts and station/camera breakdowns (DB-backed)
-- `/sop-rules` — Admin: which of the four items are required, thresholds, and what the loaded weights can detect
-- `/account` — Password + user management (admin)
-
-## Testing
-
-```powershell
-python -m pip install pytest requests
-python -m pytest tests/ -q
-```
-
-These tests are **simulated** (no camera hardware required). Real webcam/model validation still needs a live demo.
-
-## Notes
-
-- Camera passwords are never sent to the browser in discover results or public camera JSON.
-- Resolving a breach updates status only; history is preserved.
-- Evidence snapshots are stored under `evidence/YYYY-MM-DD/camera_<id>/` and served only to authorized users.
-- Do not delete `sop_database.db` or overwrite model `.pt` files.
-
-See `PROJECT_AUDIT.md` and `DEVELOPMENT_PROGRESS.md` for phased status.
+`python make_submission.py` rebuilds `dist/Kitchen-SOP-Submission.zip` without the local SQLite
+database, camera evidence, session key, training data or executable tools. See
+`SYSTEM_ARCHITECTURE.md` and `DATABASE_SCHEMA.md` for implementation details.

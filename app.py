@@ -2,6 +2,7 @@ import atexit
 import csv
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -48,14 +49,14 @@ from ppe_registry import (
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "sop_database.db"
-INSTANCE_DIR = BASE_DIR / "instance"
-EVIDENCE_DIR = BASE_DIR / "evidence"
-DEFAULT_USERNAME = "admin"
-DEFAULT_PASSWORD = "Admin@1234"
+DATA_DIR = Path(os.environ.get("KITCHEN_SOP_DATA_DIR") or BASE_DIR).expanduser().resolve()
+DB_PATH = DATA_DIR / "sop_database.db"
+INSTANCE_DIR = DATA_DIR / "instance"
+EVIDENCE_DIR = DATA_DIR / "evidence"
+DEFAULT_USERNAME = os.environ.get("KITCHEN_SOP_ADMIN_USER") or "admin"
+DEFAULT_PASSWORD = os.environ.get("KITCHEN_SOP_ADMIN_PASSWORD") or "Admin@1234"
 EVIDENCE_JPEG_QUALITY = 82
 MAX_EVIDENCE_FILES = 2000
-DETECT_STRIDE = 2
 VIOLATION_STREAK = 6
 CLEAR_STREAK = 3
 CHEF_CONFIRM_FRAMES = 4
@@ -63,10 +64,9 @@ CHEF_CONFIRM_FRAMES = 4
 TRACK_MISS_CONFIRMED = 160
 TRACK_MISS_UNCONFIRMED = 2
 # Time-based track lifetime (detector cycles vary from 0.1 s to 2 s on CPU).
-# A chef is drawn only while recently seen; a hidden chef is remembered a little
-# longer so the same person keeps the same ID when stepping back into view.
-TRACK_SHOW_SECONDS = 2.0
+# A hidden chef is remembered without being reported as in view.
 TRACK_KEEP_SECONDS = 6.0
+FRAME_STALE_SECONDS = 3.0
 # How often open chef sessions are written to the database.
 SESSION_SAVE_SECONDS = 5.0
 ALERT_COOLDOWN = 45
@@ -75,9 +75,6 @@ PPE_RECHECK_SECONDS = 3.0
 PPE_RECHECK_FRAMES = 5
 PERSON_CONF = 0.58
 PPE_CONF = 0.38
-# Gloves vary by colour/material, but too low a floor invents gloves on bare hands.
-GLOVE_CONF = 0.35
-HEADWEAR_CONF = 0.32
 # Absence classes ("Bare Hand", "Bare Hair") need to be fairly sure before they count against a chef.
 ABSENCE_CONF = 0.45
 DETECT_IMGSZ = 640
@@ -172,7 +169,7 @@ KITCHEN_HEADWEAR = {
     "kitchen_cap": "Kitchen Cap",
 }
 app = Flask(__name__)
-INSTANCE_DIR.mkdir(exist_ok=True)
+INSTANCE_DIR.mkdir(parents=True, exist_ok=True)
 secret_path = INSTANCE_DIR / "secret.key"
 if not secret_path.exists():
     secret_path.write_text(secrets.token_hex(32), encoding="utf-8")
@@ -181,7 +178,7 @@ app.secret_key = (os.environ.get("FLASK_SECRET_KEY") or secret_path.read_text(en
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=bool(os.environ.get("SESSION_COOKIE_SECURE")),
+    SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
 )
 
@@ -555,17 +552,19 @@ person_model = load_model(PERSON_MODEL_PATH)
 ppe_model = load_model(PPE_MODEL_PATH)
 
 
-def _ppe_entry(path, model):
+def _ppe_entry(path, model, exclude_items=()):
+    items = {key: name for key, name in map_model_classes(model.names).items() if key not in exclude_items}
+    absences = {key: name for key, name in map_absence_classes(model.names).items() if key in items}
     class_ids = [
         index
         for index, name in model.names.items()
-        if ppe_item_for_class(name) is not None or absence_item_for_class(name) is not None
+        if ppe_item_for_class(name) in items or absence_item_for_class(name) in absences
     ]
     return {
         "path": Path(path),
         "model": model,
-        "items": map_model_classes(model.names),
-        "absences": map_absence_classes(model.names),
+        "items": items,
+        "absences": absences,
         # Restrict auxiliary models to the four SOP wearables and internal
         # missing/bare evidence. Goggles, hardhats, safety vests, etc. cannot
         # be returned by inference.
@@ -575,7 +574,9 @@ def _ppe_entry(path, model):
 
 ppe_models = []
 if ppe_model is not None:
-    ppe_models.append(_ppe_entry(PPE_MODEL_PATH, ppe_model))
+    primary = _ppe_entry(PPE_MODEL_PATH, ppe_model)
+    if primary["items"]:
+        ppe_models.append(primary)
     for aux_path in resolve_ppe_aux_paths(ppe_model.names):
         if aux_path.resolve() == Path(PPE_MODEL_PATH).resolve():
             continue
@@ -584,11 +585,10 @@ if ppe_model is not None:
         aux = load_model(aux_path)
         if aux is None:
             continue
-        entry = _ppe_entry(aux_path, aux)
-        # Skip auxiliaries that add nothing new for SOP items or their absences.
-        already = set(ppe_class_map()) | {f"absent:{k}" for k in ppe_absence_map()}
-        gains = set(entry["items"]) | {f"absent:{k}" for k in entry["absences"]}
-        if not (gains - already):
+        # A specialist owns both positive and negative evidence for its item.
+        # Do not let a mask model's glove classes override the glove specialist.
+        entry = _ppe_entry(aux_path, aux, exclude_items=ppe_class_map())
+        if not entry["items"]:
             print(f"Skipping PPE auxiliary {aux_path.name}: no new SOP classes")
             continue
         ppe_models.append(entry)
@@ -806,6 +806,8 @@ def dashboard_stats(cameras):
 
 
 def default_password_active():
+    if DEFAULT_USERNAME != "admin" or DEFAULT_PASSWORD != "Admin@1234":
+        return False
     user = db_execute("SELECT password_hash FROM users WHERE username = ?", (DEFAULT_USERNAME,), "one")
     return bool(user and check_password_hash(user["password_hash"], DEFAULT_PASSWORD))
 
@@ -1064,6 +1066,8 @@ class FrameHub:
         self.source = source
         self.users = 0
         self.frame = None
+        self.frame_sequence = 0
+        self.captured_at = None
         self.running = False
         self.status = "CONNECTING"
         self.message = "Connecting"
@@ -1087,14 +1091,21 @@ class FrameHub:
             self.users = max(0, self.users - 1)
             if self.users == 0:
                 self.running = False
+                self.frame = None
                 self.status = "PAUSED"
                 self.message = "No active viewers"
 
     def latest(self):
+        return self.latest_sample()[1]
+
+    def latest_sample(self, after=None):
+        """Return the newest fresh capture, unless this consumer has already used it."""
         with self.lock:
-            if self.frame is None:
-                return None
-            return self.frame.copy()
+            if self.frame is None or time.monotonic() - self.captured_at > FRAME_STALE_SECONDS:
+                return None, None
+            if self.frame_sequence == after:
+                return self.frame_sequence, None
+            return self.frame_sequence, self.frame.copy()
 
     def health(self):
         with self.lock:
@@ -1127,6 +1138,7 @@ class FrameHub:
                 if not ok or frame is None:
                     misses += 1
                     with self.lock:
+                        self.frame = None
                         self._set_health("ERROR", "Waiting for frames")
                     if misses > 15:
                         capture.release()
@@ -1137,6 +1149,8 @@ class FrameHub:
                 misses = 0
                 with self.lock:
                     self.frame = frame
+                    self.frame_sequence += 1
+                    self.captured_at = time.monotonic()
                     self._set_health("ONLINE", "Receiving frames")
                 time.sleep(0.01)
         finally:
@@ -1324,13 +1338,13 @@ def classify_headwear(class_name):
     return None
 
 
-def association_score(box_a, box_b, frame_diag=1.0):
-    """ByteTrack-style association using IoU + normalized center distance."""
+def association_score(box_a, box_b):
+    """Prefer overlapping boxes; compare displacement to the people, not the room."""
     overlap = iou(box_a, box_b)
     ca = center(box_a)
     cb = center(box_b)
     dist = ((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2) ** 0.5
-    norm = max(1.0, float(frame_diag))
+    norm = max(1.0, *(math.hypot(box[2] - box[0], box[3] - box[1]) for box in (box_a, box_b)))
     center_score = max(0.0, 1.0 - (dist / norm))
     return MATCH_IOU_WEIGHT * overlap + MATCH_CENTER_WEIGHT * center_score
 
@@ -1548,14 +1562,6 @@ def is_valid_chef_person(box, conf, frame_h, frame_w, gloves):
     return True
 
 
-def ppe_min_conf(key):
-    if key == "gloves":
-        return GLOVE_CONF
-    if key == "net_cap":
-        return HEADWEAR_CONF
-    return PPE_CONF
-
-
 def empty_detections():
     return {key: [] for key in PPE_ITEMS}
 
@@ -1574,7 +1580,7 @@ def _collect_ppe_boxes(model_result, names, frame_h, frame_w, detections, negati
             if absent is not None and conf >= ABSENCE_CONF:
                 negatives[absent].append({"box": rect, "label": str(class_name), "conf": conf})
             continue
-        if conf < ppe_min_conf(key):
+        if conf < PPE_CONF:
             continue
         if key == "gloves":
             gw = rect[2] - rect[0]
@@ -1582,19 +1588,8 @@ def _collect_ppe_boxes(model_result, names, frame_h, frame_w, detections, negati
             # Ignore huge glove boxes that are really whole torsos.
             if gw * gh > frame_h * frame_w * 0.18:
                 continue
-        elif key == "net_cap":
-            # Head covers should sit in the upper part of a person, not on a hand.
-            if center(rect)[1] > frame_h * 0.72:
-                continue
         elif key == "apron":
-            cy = center(rect)[1]
-            # Aprons sit on the torso — reject floor / ceiling false hits.
-            if cy < frame_h * 0.18 or cy > frame_h * 0.92:
-                continue
-            if box_area(rect) < frame_h * frame_w * 0.01:
-                continue
-        elif key == "face_mask":
-            if center(rect)[1] > frame_h * 0.65:
+            if box_area(rect) < frame_h * frame_w * 0.004:
                 continue
         detections[key].append({"box": rect, "label": PPE_ITEMS[key]["label"], "conf": conf})
 
@@ -1622,7 +1617,7 @@ def raw_detect(frame):
     frame_h, frame_w = frame.shape[:2]
     person_ids = [index for index, name in person_model.names.items() if str(name).lower() == "person"]
     if not person_ids:
-        person_ids = [0]
+        raise ValueError("The person model has no person class")
     with infer_lock:
         person_result = person_model.predict(
             frame,
@@ -1633,6 +1628,14 @@ def raw_detect(frame):
             imgsz=DETECT_IMGSZ,
             device="cpu",
         )[0]
+        person_candidates = []
+        for box in person_result.boxes or []:
+            rect = xyxy_of(box)
+            conf = float(box.conf[0]) if box.conf is not None else 0.0
+            if is_valid_chef_person(rect, conf, frame_h, frame_w, []):
+                person_candidates.append({"box": rect, "conf": conf})
+        if not person_candidates:
+            return result
         ppe_results = []
         for entry in models:
             ppe_results.append(
@@ -1641,7 +1644,7 @@ def raw_detect(frame):
                     entry["model"].predict(
                         frame,
                         classes=entry["class_ids"],
-                        conf=min(PPE_CONF, GLOVE_CONF, HEADWEAR_CONF, ABSENCE_CONF),
+                        conf=min(PPE_CONF, ABSENCE_CONF),
                         iou=0.4,
                         verbose=False,
                         imgsz=PPE_IMGSZ,
@@ -1660,14 +1663,10 @@ def raw_detect(frame):
         negatives[key] = nms_boxes(negatives[key], 0.4)
     gloves = detections["gloves"]
 
-    person_candidates = []
-    for box in person_result.boxes or []:
-        rect = xyxy_of(box)
-        conf = float(box.conf[0]) if box.conf is not None else 0.0
-        if not is_valid_chef_person(rect, conf, frame_h, frame_w, gloves):
-            continue
-        person_candidates.append({"box": rect, "conf": conf})
-
+    person_candidates = [
+        item for item in person_candidates
+        if not looks_like_hand_not_chef(item["box"], frame_h, frame_w, gloves)
+    ]
     person_candidates = nms_boxes(person_candidates, 0.5)
     person_candidates.sort(key=lambda item: item["box"][0])
     result["people"] = [item["box"] for item in person_candidates]
@@ -1689,6 +1688,7 @@ class LineTracker:
     def __init__(self):
         self.tracks = []
         self.next_id = 1
+        self.active_items = None
         # Confirmed chefs that left the frame; drained by the engine to close their session.
         self.finished = []
 
@@ -1708,7 +1708,6 @@ class LineTracker:
             "miss": 0,
             "hits": 1,
             "confirmed": False,
-            "was_compliant": False,
             "person_conf": person_conf,
             "ppe": {
                 key: {"ok": False, "streak": 0, "miss": 0, "conf": 0.0, "count": 0}
@@ -1719,6 +1718,7 @@ class LineTracker:
             "ppe_checked_at": None,
             "recheck_frames": 0,
             "recheck_hits": {key: 0 for key in PPE_ITEMS},
+            "recheck_misses": {key: 0 for key in PPE_ITEMS},
             "hold_hit": {key: 0 for key in PPE_ITEMS},
             "hold_miss": {key: 0 for key in PPE_ITEMS},
             "status": "UNKNOWN",
@@ -1741,6 +1741,7 @@ class LineTracker:
         track["ppe_checked_at"] = now
         track["recheck_frames"] = 0
         track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
+        track["recheck_misses"] = {key: 0 for key in PPE_ITEMS}
         track["hold_hit"] = {key: 0 for key in PPE_ITEMS}
         track["hold_miss"] = {key: 0 for key in PPE_ITEMS}
         self._sync_ppe_from_saved(track, active)
@@ -1786,7 +1787,7 @@ class LineTracker:
                 if settled:
                     self._lock_ppe(track, active, now)
         else:
-            checked_at = track.get("ppe_checked_at") or now
+            checked_at = track["ppe_checked_at"]
             holding = (now - checked_at) < PPE_RECHECK_SECONDS
             saved = dict(track.get("ppe_saved") or {})
             hold_hit = track.setdefault("hold_hit", {key: 0 for key in PPE_ITEMS})
@@ -1810,43 +1811,51 @@ class LineTracker:
                 track["recheck_frames"] = 0
                 track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
             else:
-                # Recheck window: need repeated hits to keep YES (one lucky frame is not enough).
-                track["recheck_frames"] = int(track.get("recheck_frames") or 0) + 1
-                hits = track.setdefault("recheck_hits", {key: 0 for key in PPE_ITEMS})
-                bare = track.setdefault("recheck_bare", {key: 0 for key in PPE_ITEMS})
+                # Apply the configured thresholds during rechecks as well. Ambiguous
+                # evidence keeps the previous verdict rather than inventing a change.
+                track["recheck_frames"] += 1
+                hits, misses = track["recheck_hits"], track["recheck_misses"]
                 for key in active:
-                    if found.get(key):
-                        hits[key] = int(hits.get(key) or 0) + 1
-                    if negative.get(key):
-                        bare[key] = int(bare.get(key) or 0) + 1
-                if track["recheck_frames"] >= max(1, PPE_RECHECK_FRAMES):
-                    need = max(2, CLEAR_STREAK)
-                    track["ppe_saved"] = {
-                        key: int(hits.get(key) or 0) >= need and int(hits.get(key) or 0) > int(bare.get(key) or 0)
-                        for key in active
-                    }
-                    track["recheck_bare"] = {key: 0 for key in PPE_ITEMS}
+                    if found.get(key) and not negative.get(key):
+                        hits[key] += 1
+                        misses[key] = 0
+                        if hits[key] >= CLEAR_STREAK:
+                            saved[key] = True
+                    else:
+                        hits[key] = 0
+                        misses[key] += miss_weight(key)
+                        if misses[key] >= VIOLATION_STREAK:
+                            saved[key] = False
+                track["ppe_saved"] = saved
+                self._sync_ppe_from_saved(track, active)
+                if track["recheck_frames"] >= max(PPE_RECHECK_FRAMES, CLEAR_STREAK, VIOLATION_STREAK):
                     track["ppe_checked_at"] = now
                     track["recheck_frames"] = 0
-                    track["recheck_hits"] = {key: 0 for key in PPE_ITEMS}
-                    track["hold_hit"] = {key: 0 for key in PPE_ITEMS}
-                    track["hold_miss"] = {key: 0 for key in PPE_ITEMS}
-                    self._sync_ppe_from_saved(track, active)
+                    track["hold_hit"], track["hold_miss"] = hits, misses
+                    track["recheck_hits"] = dict.fromkeys(PPE_ITEMS, 0)
+                    track["recheck_misses"] = dict.fromkeys(PPE_ITEMS, 0)
 
-        status = compliance_status(track, active)
-        track["status"] = status
-        if status == "COMPLIANT":
-            track["was_compliant"] = True
+        track["status"] = compliance_status(track, active)
 
     def update(self, people, detections, person_confs=None, negatives=None):
         """`detections` maps SOP item keys (see PPE_ITEMS) to detected boxes;
         `negatives` maps the same keys to absence boxes ("Bare Hand")."""
         detections = detections or {}
         negatives = negatives or {}
-        active = active_ppe_items()
+        active = tuple(active_ppe_items())
+        now = time.time()
+        expired = [track for track in self.tracks if now - track["last_seen"] > TRACK_KEEP_SECONDS]
+        self.finished.extend(track for track in expired if track["confirmed"])
+        self.tracks = [track for track in self.tracks if now - track["last_seen"] <= TRACK_KEEP_SECONDS]
         used_tracks = set()
         for track in self.tracks:
             track["seen"] = False
+            if active != self.active_items:
+                track["ppe_locked"] = False
+                track["ppe_saved"] = {}
+                for state in track["ppe"].values():
+                    state.update(ok=False, streak=0, miss=0)
+        self.active_items = active
 
         item_maps = {
             key: assign_items(
@@ -1867,23 +1876,20 @@ class LineTracker:
             for key in PPE_ITEMS
         }
         person_confs = person_confs or [0.0] * len(people)
-        frame_diag = 1.0
-        if people:
-            xs = [b[0] for b in people] + [b[2] for b in people]
-            ys = [b[1] for b in people] + [b[3] for b in people]
-            frame_diag = max(1.0, ((max(xs) - min(xs)) ** 2 + (max(ys) - min(ys)) ** 2) ** 0.5)
+        pairs = []
+        for person_index, person in enumerate(people):
+            for index, track in enumerate(self.tracks):
+                score = association_score(person, track["box"])
+                if score > MATCH_MIN_SCORE:
+                    pairs.append((score, person_index, index))
+        matches = {}
+        for _, person_index, index in sorted(pairs, reverse=True):
+            if person_index not in matches and index not in used_tracks:
+                matches[person_index] = index
+                used_tracks.add(index)
 
         for person_index, person in enumerate(people):
-            best_idx = None
-            best_score = MATCH_MIN_SCORE
-            for index, track in enumerate(self.tracks):
-                if index in used_tracks:
-                    continue
-                score = association_score(person, track["box"], frame_diag=frame_diag)
-                if score > best_score:
-                    best_score = score
-                    best_idx = index
-
+            best_idx = matches.get(person_index)
             found = {key: item_maps[key].get(person_index, []) for key in PPE_ITEMS}
             negative = {key: negative_maps[key].get(person_index, []) for key in PPE_ITEMS}
             conf = float(person_confs[person_index]) if person_index < len(person_confs) else 0.0
@@ -1891,9 +1897,7 @@ class LineTracker:
             if best_idx is None:
                 track = self._new_track(person, conf)
                 self.tracks.append(track)
-                used_tracks.add(len(self.tracks) - 1)
             else:
-                used_tracks.add(best_idx)
                 track = self.tracks[best_idx]
                 track["box"] = person
                 track["seen"] = True
@@ -1902,7 +1906,7 @@ class LineTracker:
                 track["person_conf"] = conf
                 if track["hits"] >= CHEF_CONFIRM_FRAMES:
                     track["confirmed"] = True
-            track["last_seen"] = time.time()
+            track["last_seen"] = now
             self._apply_ppe(track, found, active, negative)
             self._record_stats(track, active)
 
@@ -1943,10 +1947,7 @@ class LineTracker:
             # detector is intentionally limited to the four wearable items.
 
         for track in sorted(self.tracks, key=lambda row: row["box"][0]):
-            if not track.get("confirmed"):
-                continue
-            # Only chefs actually in view are drawn; remembered ones stay hidden.
-            if now - track.get("last_seen", now) > TRACK_SHOW_SECONDS:
+            if not track["confirmed"] or not track["seen"]:
                 continue
             label = f"Chef {track['id']}"
             if not self.is_ready(track, active):
@@ -2333,12 +2334,15 @@ def build_live_summary(camera_id, reports, detections, negatives, objects, activ
     """JSON-friendly view of one camera's latest detection cycle for the live strip."""
     detections = detections or {}
     negatives = negatives or {}
+    supported = ppe_class_map()
     items = {}
     for key, spec in PPE_ITEMS.items():
         enforced = key in active
         items[key] = {
             "label": spec["label"],
             "icon": spec["icon"],
+            "required": bool(SOP_REQUIRED.get(key)),
+            "supported": key in supported,
             "enforced": enforced,
             "detected": len(detections.get(key) or []),
             "bare": len(negatives.get(key) or []),
@@ -2403,6 +2407,7 @@ class DetectionEngine:
             "negatives": empty_detections(),
             "objects": {},
             "paused": False,
+            "unavailable": None,
             "latency_ms": None,
             "fps": None,
             "updated": None,
@@ -2445,6 +2450,8 @@ class DetectionEngine:
 
     def live_summary(self):
         with self.lock:
+            if self.result["unavailable"]:
+                return {"camera_id": self.camera_id, "available": False, "reason": self.result["unavailable"]}
             return dict(self.summary) if self.summary else None
 
     def current_hub(self):
@@ -2486,6 +2493,14 @@ class DetectionEngine:
             self.source = source
             self.tracker = LineTracker()
             self.last_log = {}
+        self._clear_result("Waiting for camera frames")
+
+    def _clear_result(self, reason=None, paused=False):
+        self._publish(
+            drawings=[], reports=[], detections=empty_detections(), negatives=empty_detections(),
+            objects={}, paused=paused, unavailable=reason, latency_ms=None, fps=None,
+            updated=None, frame_size=None,
+        )
 
     def _persist_sessions(self, camera, now, force=False):
         finished = self.tracker.drain_finished()
@@ -2498,43 +2513,67 @@ class DetectionEngine:
     # -- worker ------------------------------------------------------------
     def _loop(self):
         camera = None
-        cycle = 0
+        refresh_at = 0.0
         fps_window = []
+        last_sequence = None
         try:
             while self._should_run():
-                if camera is None or cycle % 20 == 0:
+                if time.monotonic() >= refresh_at:
                     camera = get_camera(self.camera_id)
+                    refresh_at = time.monotonic() + 0.5
                 if not camera or not camera.get("enabled"):
                     if self.source is not None:
                         self._switch_source(None)
-                    self._publish(drawings=[], reports=[], detections=empty_detections(), negatives=empty_detections(), objects={}, paused=False)
+                    self._clear_result("Camera turned off")
                     time.sleep(0.5)
-                    cycle += 1
                     continue
                 source, error = build_source(camera)
                 if error or source is None:
                     if self.source is not None:
                         self._switch_source(None)
+                    self._clear_result("Camera is not configured")
                     time.sleep(0.5)
-                    cycle += 1
                     continue
                 if source != self.source:
                     self._switch_source(source)
+                    last_sequence = None
+                    fps_window.clear()
                 hub, _ = self.current_hub()
-                frame = hub.latest() if hub is not None else None
-                if frame is None:
-                    time.sleep(0.1)
-                    cycle += 1
-                    continue
-                frame = fit_width(frame)
-                cycle += 1
                 if camera.get("detection_paused"):
-                    self._publish(drawings=[], reports=[], detections=empty_detections(), negatives=empty_detections(), objects={}, paused=True, frame_size=list(frame.shape[:2]))
+                    if not self.result["paused"]:
+                        save_chef_sessions(camera, self.tracker.close_all(), ended=True)
+                        self.last_log.clear()
+                        self._clear_result(paused=True)
+                    fps_window.clear()
                     time.sleep(0.2)
                     continue
+                if person_model is None or not iter_ppe_models():
+                    self._clear_result("Detection models are unavailable")
+                    time.sleep(0.5)
+                    continue
+                sequence, frame = hub.latest_sample(last_sequence) if hub is not None else (None, None)
+                if sequence is None:
+                    if self.result["unavailable"] != "Waiting for camera frames":
+                        self._clear_result("Waiting for camera frames")
+                    fps_window.clear()
+                if frame is None:
+                    time.sleep(0.05)
+                    continue
+                last_sequence = sequence
+                frame = fit_width(frame)
                 started = time.perf_counter()
                 try:
                     found = raw_detect(frame)
+                    # Inference can take seconds on CPU. Do not publish or log an
+                    # in-flight verdict if the operator changed the camera meanwhile.
+                    camera = get_camera(self.camera_id)
+                    refresh_at = time.monotonic() + 0.5
+                    if (
+                        not camera or not camera.get("enabled") or camera.get("detection_paused")
+                        or build_source(camera)[0] != source
+                    ):
+                        self._clear_result("Camera settings changed; waiting for fresh detection")
+                        continue
                     drawings, reports = self.tracker.update(
                         found["people"],
                         found["detections"],
@@ -2543,6 +2582,7 @@ class DetectionEngine:
                     )
                 except Exception as exc:
                     print(f"Detection failed on camera {self.camera_id}: {exc}")
+                    self._clear_result("Detection temporarily unavailable")
                     time.sleep(0.5)
                     continue
                 latency = (time.perf_counter() - started) * 1000.0
@@ -2556,13 +2596,17 @@ class DetectionEngine:
                     negatives=found["negatives"],
                     objects=found["objects"],
                     paused=False,
+                    unavailable=None,
                     latency_ms=round(latency, 1),
                     fps=fps,
                     updated=now,
                     frame_size=list(frame.shape[:2]),
                 )
-                self._log_alerts(camera, frame, drawings, reports, found["objects"], now)
-                self._persist_sessions(camera, now)
+                try:
+                    self._log_alerts(camera, frame, drawings, reports, found["objects"], now)
+                    self._persist_sessions(camera, now)
+                except sqlite3.Error as exc:
+                    print(f"Could not save detection data for camera {self.camera_id}: {exc}")
                 time.sleep(0.005)
         finally:
             try:
@@ -2572,20 +2616,25 @@ class DetectionEngine:
             hub, source = self.current_hub()
             if source is not None:
                 release_hub(source)
+            self._clear_result("Analyser is not active")
             with self.lock:
                 self.hub = None
                 self.source = None
                 self.running = False
 
     def _log_alerts(self, camera, frame, drawings, reports, objects, now):
-        # Only log confirmed VIOLATION rows; PENDING never creates alerts.
+        # A previous chef's alert must not suppress a different chef's breach.
+        tracked = {track["uid"] for track in self.tracker.tracks}
+        self.last_log = {key: when for key, when in self.last_log.items() if key[0] in tracked}
         due = {}
-        for key in PPE_ITEMS:
-            rows = [row for row in reports if key in row.get("missing", ())]
-            if not rows:
-                self.last_log.pop(key, None)
-            elif now - self.last_log.get(key, 0) >= ALERT_COOLDOWN:
-                due[key] = rows
+        for row in reports:
+            missing = set(row.get("missing", ())) if row["status"] == "VIOLATION" else set()
+            for key in PPE_ITEMS:
+                token = row["uid"], key
+                if key not in missing:
+                    self.last_log.pop(token, None)
+                elif now - self.last_log.get(token, float("-inf")) >= ALERT_COOLDOWN:
+                    due.setdefault(key, []).append(row)
         if not due:
             return
         snapshot = draw_overlay(frame.copy(), drawings, reports, objects)
@@ -2600,7 +2649,8 @@ class DetectionEngine:
                 frame=snapshot,
                 confidence=conf,
             )
-            self.last_log[key] = now
+            for row in rows:
+                self.last_log[row["uid"], key] = now
 
 
 detection_engines = {}
@@ -2661,7 +2711,9 @@ def generate_frames(camera_id):
                 frame_index += 1
                 continue
 
-            hub, _ = engine.current_hub()
+            hub, current_source = engine.current_hub()
+            if source != current_source:
+                hub = None
             frame = hub.latest() if hub is not None else None
             health = hub.health() if hub is not None else {"status": "CONNECTING", "message": "Starting analyser"}
             if frame_index % 40 == 0:
@@ -2679,7 +2731,7 @@ def generate_frames(camera_id):
             frame_index += 1
             frame = fit_width(frame)
             result = engine.snapshot()
-            if result.get("paused"):
+            if camera.get("detection_paused") or result.get("paused"):
                 cv2.putText(
                     frame,
                     "Detection paused",
@@ -2997,8 +3049,12 @@ def camera_live_api(camera_id):
     summary = engine.live_summary() if engine is not None else None
     if not camera.get("enabled"):
         return jsonify({"camera_id": camera_id, "available": False, "reason": "Camera turned off"})
+    if camera.get("detection_paused"):
+        return jsonify({"camera_id": camera_id, "available": True, "detector": {"paused": True}})
     if summary is None:
         return jsonify({"camera_id": camera_id, "available": False, "reason": "Analyser starting"})
+    if summary.get("available") is False:
+        return jsonify(summary)
     summary["available"] = True
     summary["health"] = camera.get("health_status") or "UNKNOWN"
     if g.user["role"] != "admin":
@@ -3851,11 +3907,13 @@ atexit.register(shutdown_engines)
 atexit.register(shutdown_frame_hubs)
 
 if __name__ == "__main__":
-    print("Kitchen SOP Compliance is starting at http://127.0.0.1:5000")
+    host = os.environ.get("FLASK_RUN_HOST") or "127.0.0.1"
+    port = int(os.environ.get("FLASK_RUN_PORT") or 5000)
+    print(f"Kitchen SOP Compliance is starting at http://{host}:{port}")
     if default_password_active():
         print(f"First sign-in: {DEFAULT_USERNAME} / {DEFAULT_PASSWORD}")
     try:
-        app.run(host="0.0.0.0", port=5000, debug=False, threaded=True, use_reloader=False)
+        app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
     finally:
         shutdown_engines()
         shutdown_frame_hubs()
