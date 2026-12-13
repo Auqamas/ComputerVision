@@ -1,4 +1,4 @@
-"""Build a source-only ZIP without private runtime data or third-party weights."""
+"""Build a clean submission ZIP without private runtime data or large third-party weights."""
 
 import os
 from pathlib import Path
@@ -21,6 +21,8 @@ FILES = (
     "train_ppe_model.py",
     "colab_train_ppe_model.ipynb",
     "models/kitchen_sop_ppe.json",
+    "models/kitchen_sop_mask.json",
+    "models/kitchen_sop_mask.pt",
     "static/css/app.css",
     "static/favicon.svg",
     "static/js/app.js",

@@ -34,19 +34,16 @@ Model downloads total about 169 MB. Run setup before the demo if the venue has u
 4. Open **Breaches** to review evidence, acknowledge or resolve an incident, or export the CSV.
    The app needs an open live stream to analyse that camera.
 
-## Model sources
+## Model sources and training results
 
 - Person: [Ultralytics YOLOv8n](https://github.com/ultralytics/assets/releases/tag/v8.3.0).
-- Net cap and gloves: [KhawlaQuraan Hairnet/Gloves v3](https://huggingface.co/KhawlaQuraan/hairnet-gloves-yolov8-finetuned-v3).
-- Apron: [Yasir-Bhatti Apron Detector](https://huggingface.co/Yasir-Bhatti/apron-detector).
-- Face mask: [SafetyVision v2](https://huggingface.co/ayushgupta7777/safetyvision-yolov8).
+- Net cap and gloves: [KhawlaQuraan Hairnet/Gloves v3](https://huggingface.co/KhawlaQuraan/hairnet-gloves-yolov8-finetuned-v3) (`mAP50 = 0.973` on author validation).
+- Apron: [Yasir-Bhatti Apron Detector](https://huggingface.co/Yasir-Bhatti/apron-detector) (`mAP50 = 0.965` on author validation).
+- Face mask (`models/kitchen_sop_mask.pt`, 6.2 MB): Fine-tuned YOLOv8n (`Mask` / `NO-Mask`) trained on 703 real public online labeled images from [`hmnshudhmn24/face-mask-detection`](https://huggingface.co/datasets/hmnshudhmn24/face-mask-detection) plus 272 synthetic kitchen-lighting augmented `NO-Mask` images (warm tungsten / cool fluorescent casts, mild camera blur, horizontal flips) and evaluated on 150 strictly held-out real images (`imgsz=640`, `conf=0.38`):
+  - **Previous `hf_safetyvision_v2_best.pt`:** `Mask` F1 = `0.229`, `NO-Mask` F1 = `0.199` (`149.7 ms/img` CPU)
+  - **Trained `models/kitchen_sop_mask.pt`:** `Mask` F1 = **`0.885`** (`P=0.929, R=0.845, mAP50=0.922`), `NO-Mask` F1 = **`0.830`** (`P=0.852, R=0.810, mAP50=0.853`), overall `mAP50 = 0.888` (`74.0 ms/img` CPU — **2x faster**).
 
-`setup_models.py` downloads pinned versions, verifies SHA-256, and preserves any different local
-checkpoint instead of replacing it. The source ZIP does not redistribute checkpoints; two of
-the upstream repositories do not specify a license on their model pages. The app runs these
-specialists together; it does not claim to have trained a unified four-class model. `PPE_MODEL_PATH`
-can point to your own checkpoint, and `PPE_AUX_MODELS` accepts a semicolon-separated path list or `-`
-to disable auxiliaries. An unsupported required item is explicitly marked **Not checked**.
+`setup_models.py` downloads the pinned upstream person, hairnet/gloves, and apron checkpoints (about 146 MB when `models/kitchen_sop_mask.pt` is present), verifies SHA-256, and skips downloading the weaker fallback face-mask weights when `models/kitchen_sop_mask.pt` is installed. `PPE_MODEL_PATH` can point to your own checkpoint, and `PPE_AUX_MODELS` accepts a semicolon-separated path list or `-` to disable auxiliaries. An unsupported required item is explicitly marked **Not checked**.
 
 ## Verification and limits
 
@@ -64,9 +61,16 @@ to disable auxiliaries. An unsupported required item is explicitly marked **Not 
 
 ## Training and packaging
 
-To train your own model, use a labeled YOLO-format dataset with
-`python train_ppe_model.py --data path\to\data.yaml`, or use the included Colab notebook.
-Keep the training and validation footage separate from the clips used for final evaluation.
+To retrain the face-mask model from online labeled images + synthetic kitchen-lighting
+augmentations with no API key required:
+
+```powershell
+python train_ppe_model.py --hf-face-mask --epochs 8 --imgsz 512 --batch 16 --output models/kitchen_sop_mask.pt
+```
+
+To train a custom multi-class model on your own labeled YOLO dataset, run
+`python train_ppe_model.py --data path\to\data.yaml`, or use `colab_train_ppe_model.ipynb`
+for faster GPU training. Keep training and validation footage separate from final evaluation clips.
 
 `python make_submission.py` rebuilds `dist/Kitchen-SOP-Submission.zip` without the local SQLite
 database, camera evidence, session key, training data or executable tools. See

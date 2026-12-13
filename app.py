@@ -120,7 +120,8 @@ def resolve_ppe_aux_paths(primary_names):
 
     Default auto-pick (when PPE_AUX_MODELS is unset):
       - models/hf_apron_best.pt           → Apron / no_apron
-      - models/hf_safetyvision_v2_best.pt → Face Mask / NO-Mask (and glove absences)
+      - models/kitchen_sop_mask.pt        → Trained Face Mask / NO-Mask (preferred)
+      - models/hf_safetyvision_v2_best.pt → Fallback Face Mask / NO-Mask
     Override with a semicolon-separated list of paths in PPE_AUX_MODELS, or set it to
     "-" to disable auxiliaries.
     """
@@ -139,11 +140,15 @@ def resolve_ppe_aux_paths(primary_names):
     covered = set(map_model_classes(primary_names or {}))
     paths = []
     apron = BASE_DIR / "models" / "hf_apron_best.pt"
-    mask = BASE_DIR / "models" / "hf_safetyvision_v2_best.pt"
+    trained_mask = BASE_DIR / "models" / "kitchen_sop_mask.pt"
+    fallback_mask = BASE_DIR / "models" / "hf_safetyvision_v2_best.pt"
     if "apron" not in covered and apron.exists():
         paths.append(apron)
-    if "face_mask" not in covered and mask.exists():
-        paths.append(mask)
+    if "face_mask" not in covered:
+        if trained_mask.exists():
+            paths.append(trained_mask)
+        elif fallback_mask.exists():
+            paths.append(fallback_mask)
     return paths
 
 

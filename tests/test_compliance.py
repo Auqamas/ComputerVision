@@ -692,3 +692,26 @@ def test_evidence_snapshot_roundtrip(tmp_path, monkeypatch):
     rel = sop.save_evidence_snapshot(camera, frame, "missing_apron")
     assert rel.startswith("evidence/")
     assert (tmp_path / rel).is_file()
+
+
+def test_resolve_ppe_aux_paths_prefers_trained_mask_model(tmp_path, monkeypatch):
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    apron = models_dir / "hf_apron_best.pt"
+    trained_mask = models_dir / "kitchen_sop_mask.pt"
+    fallback_mask = models_dir / "hf_safetyvision_v2_best.pt"
+    apron.write_bytes(b"a")
+    fallback_mask.write_bytes(b"f")
+
+    monkeypatch.setattr(sop, "BASE_DIR", tmp_path)
+    monkeypatch.delenv("PPE_AUX_MODELS", raising=False)
+
+    # Without trained mask weights, falls back to hf_safetyvision_v2_best.pt
+    paths = sop.resolve_ppe_aux_paths({0: "Hairnet", 1: "Glove"})
+    assert paths == [apron, fallback_mask]
+
+    # Once models/kitchen_sop_mask.pt exists, it takes priority over the fallback
+    trained_mask.write_bytes(b"t")
+    paths = sop.resolve_ppe_aux_paths({0: "Hairnet", 1: "Glove"})
+    assert paths == [apron, trained_mask]
+

@@ -1,0 +1,50 @@
+{
+  "trained_at": "2026-12-13 20:39:03",
+  "dataset": "hmnshudhmn24/face-mask-detection + synthetic kitchen-lighting NO-Mask augmentations",
+  "source": "https://huggingface.co/datasets/hmnshudhmn24/face-mask-detection",
+  "base_weights": "mrisdi/yolov8-mask (YOLOv8n, 3.0M params)",
+  "weights_file": "models/kitchen_sop_mask.pt",
+  "sha256": "e8c05b0a726b53273838db80cca030abd1d99547ed75da968fe4e77510c74b51",
+  "classes": ["Mask", "NO-Mask"],
+  "sop_items": {
+    "face_mask": "Mask (presence) / NO-Mask (absence or improperly worn)"
+  },
+  "train_images": 975,
+  "train_images_real": 703,
+  "train_images_synthetic_kitchen_aug": 272,
+  "val_images_strict_held_out": 150,
+  "epochs_requested": 8,
+  "epochs_completed": 8,
+  "train_imgsz": 512,
+  "eval_imgsz": 640,
+  "device": "cpu",
+  "train_minutes": 40.7,
+  "metrics_val_640": {
+    "precision": 0.8847,
+    "recall": 0.8222,
+    "map50": 0.8875,
+    "map50_95": 0.5839
+  },
+  "per_class_val_640": {
+    "Mask": {"precision": 0.9353, "recall": 0.8416, "map50": 0.9221, "map50_95": 0.6243},
+    "NO-Mask": {"precision": 0.8341, "recall": 0.8028, "map50": 0.8529, "map50_95": 0.5435}
+  },
+  "app_threshold_benchmark_conf038_iou045_imgsz640": {
+    "previous_hf_safetyvision_v2_best": {
+      "Mask": {"precision": 0.280, "recall": 0.193, "f1": 0.229},
+      "NO-Mask": {"precision": 0.388, "recall": 0.134, "f1": 0.199},
+      "ms_per_image_cpu": 149.7
+    },
+    "pretrained_mrisdi_base": {
+      "Mask": {"precision": 0.891, "recall": 0.691, "f1": 0.778},
+      "NO-Mask": {"precision": 0.902, "recall": 0.261, "f1": 0.404},
+      "ms_per_image_cpu": 80.4
+    },
+    "trained_kitchen_sop_mask": {
+      "Mask": {"precision": 0.929, "recall": 0.845, "f1": 0.885},
+      "NO-Mask": {"precision": 0.852, "recall": 0.810, "f1": 0.830},
+      "ms_per_image_cpu": 74.0
+    }
+  },
+  "notes": "Trained on 703 real public online labeled images plus 272 synthetic kitchen-lighting augmented images (warm tungsten / cool fluorescent casts, mild camera blur, horizontal flips) derived strictly from the training split to balance NO-Mask / improperly-worn masks. Evaluated on 150 strictly held-out real online images never seen during training. Real kitchen CCTV video accuracy remains unmeasured until labeled kitchen clips are collected."
+}

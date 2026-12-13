@@ -1,33 +1,34 @@
 {
-  "trained_at": "2026-05-11 (upstream primary) + 2026-12-08 auxiliaries",
-  "dataset": "Multi-model Kitchen SOP coverage (not a single 4-class train)",
+  "trained_at": "2026-05-11 (upstream primary) + 2026-12-13 (trained face-mask model)",
+  "dataset": "Multi-model Kitchen SOP coverage (online pretrained hairnet/gloves + apron, fine-tuned online+synthetic face-mask)",
   "source": "ensemble",
   "base_weights": "see files",
-  "classes": ["Bare Hand", "Hairnet", "Glove", "Bare Hair", "apron", "no_apron", "Mask", "NO-Mask", "Gloves", "NO-Gloves"],
+  "classes": ["Bare Hand", "Hairnet", "Glove", "Bare Hair", "apron", "no_apron", "Mask", "NO-Mask"],
   "sop_items": {
-    "gloves": "Glove (kitchen_sop_ppe.pt / Khawla)",
-    "net_cap": "Hairnet (kitchen_sop_ppe.pt / Khawla)",
+    "gloves": "Glove (kitchen_sop_ppe.pt / Khawla v3)",
+    "net_cap": "Hairnet (kitchen_sop_ppe.pt / Khawla v3)",
     "apron": "apron (hf_apron_best.pt / Yasir-Bhatti)",
-    "face_mask": "Mask (hf_safetyvision_v2_best.pt)"
+    "face_mask": "Mask / NO-Mask (kitchen_sop_mask.pt / fine-tuned on online + synthetic kitchen-augmented images)"
   },
   "files": [
     "models/kitchen_sop_ppe.pt",
     "models/hf_apron_best.pt",
-    "models/hf_safetyvision_v2_best.pt"
+    "models/kitchen_sop_mask.pt"
   ],
-  "train_images": null,
+  "train_images": 975,
   "train_fraction": null,
-  "val_images": null,
-  "epochs_requested": null,
-  "epochs_completed": null,
+  "val_images": 150,
+  "epochs_requested": 8,
+  "epochs_completed": 8,
   "imgsz": 640,
   "device": "cpu ensemble",
-  "train_minutes": null,
-  "metrics": {"precision": null, "recall": null, "map50": null, "map50_95": null},
+  "train_minutes": 40.7,
+  "metrics": {"precision": 0.8847, "recall": 0.8222, "map50": 0.8875, "map50_95": 0.5839},
   "per_class": {
     "gloves_hairnet_author_map50": 0.973,
-    "apron_author": "Yasir-Bhatti/apron-detector (classes apron, no_apron)",
-    "mask_author_map50_safetyvision": 0.787
+    "apron_author_map50": 0.965,
+    "mask_held_out_val_map50_640": 0.9221,
+    "no_mask_held_out_val_map50_640": 0.8529
   },
-  "notes": "The app runs three YOLO weight files and merges boxes. Gloves and Hairnet come from the Khawla hairnet-gloves v3 weights installed as kitchen_sop_ppe.pt. Apron comes from hf_apron_best.pt. Face Mask comes from hf_safetyvision_v2_best.pt (Mask / NO-Mask). This is not a single trained 4-class Kitchen SOP model; a unified model from colab_train_ppe_model.ipynb would replace the auxiliaries when available. Accuracy on real kitchen video is unmeasured."
+  "notes": "The app runs three YOLO weight files and merges boxes by specialist ownership. Gloves and Hairnet come from Khawla hairnet-gloves v3 (models/kitchen_sop_ppe.pt). Apron comes from Yasir-Bhatti apron-detector (models/hf_apron_best.pt). Face Mask / NO-Mask comes from models/kitchen_sop_mask.pt, fine-tuned on 703 real public online labeled images plus 272 synthetic kitchen-lighting augmented images and evaluated on 150 strictly held-out real images (mAP50=0.888; Mask F1=0.885, NO-Mask F1=0.830 at conf=0.38, replacing hf_safetyvision_v2_best.pt which scored Mask F1=0.229 / NO-Mask F1=0.199). Accuracy on real kitchen CCTV video is unmeasured."
 }

@@ -61,4 +61,7 @@ def install(relative_path, url, expected_digest):
 
 if __name__ == "__main__":
     for spec in MODELS:
+        if spec[0] == "models/hf_safetyvision_v2_best.pt" and (ROOT / "models" / "kitchen_sop_mask.pt").exists():
+            print("Skipping fallback models/hf_safetyvision_v2_best.pt (trained models/kitchen_sop_mask.pt already installed)", flush=True)
+            continue
         install(*spec)

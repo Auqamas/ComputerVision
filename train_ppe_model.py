@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,16 @@ def parse_args():
     source.add_argument(
         "--roboflow",
         help="Roboflow Universe dataset as workspace/project/version. Needs ROBOFLOW_API_KEY in the environment.",
+    )
+    source.add_argument(
+        "--hf-face-mask",
+        action="store_true",
+        help="Download the public Hugging Face face-mask dataset (hmnshudhmn24/face-mask-detection, no API key needed).",
+    )
+    parser.add_argument(
+        "--base",
+        default=str(BASE_WEIGHTS),
+        help="Starting checkpoint for transfer learning (defaults to yolov8n.pt).",
     )
     parser.add_argument(
         "--resume",
@@ -89,8 +100,8 @@ def parse_args():
         help="Train even if the dataset lacks one of: hairnet, gloves, apron, face mask.",
     )
     args = parser.parse_args()
-    if not args.resume and not (args.data or args.zip or args.roboflow):
-        parser.error("give one of --data, --zip, --roboflow (or --resume to continue a run)")
+    if not args.resume and not (args.data or args.zip or args.roboflow or args.hf_face_mask):
+        parser.error("give one of --data, --zip, --roboflow, --hf-face-mask (or --resume to continue a run)")
     if not 0 < args.fraction <= 1:
         parser.error("--fraction must be in (0, 1]")
     return args
@@ -185,6 +196,119 @@ def download_roboflow(spec):
                     print(f"  {size}")
                     next_report = done + 200 * (1 << 20)
     return extract_zip(zip_path, target)
+
+
+def download_hf_face_mask(raw_dir=None, val_count=150, synth_kitchen_aug=True):
+    """Download & convert hmnshudhmn24/face-mask-detection (VOC XML) into YOLO train/val splits."""
+    target = DATASETS_DIR / "hf_face_mask_yolo"
+    yaml_path = target / "data.yaml"
+    if yaml_path.is_file() and count_images(target / "images" / "train") > 0:
+        print(f"Dataset already prepared: {target}")
+        return yaml_path
+
+    import random
+    import cv2
+    import numpy as np
+
+    random.seed(42)
+    np.random.seed(42)
+
+    if raw_dir is None:
+        from huggingface_hub import snapshot_download
+
+        raw_dir = DATASETS_DIR / "hf_face_mask_raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        print("Downloading public face-mask dataset from Hugging Face (hmnshudhmn24/face-mask-detection)...")
+        snapshot_download(
+            repo_id="hmnshudhmn24/face-mask-detection",
+            repo_type="dataset",
+            local_dir=str(raw_dir),
+            max_workers=4,
+        )
+    raw_dir = Path(raw_dir)
+    for split in ("train", "val"):
+        (target / "images" / split).mkdir(parents=True, exist_ok=True)
+        (target / "labels" / split).mkdir(parents=True, exist_ok=True)
+
+    xmls = sorted((raw_dir / "annotations").glob("*.xml"))
+    if not xmls:
+        fail(f"No XML annotations found under {raw_dir / 'annotations'}")
+
+    def numeric_key(path):
+        digits = "".join(ch for ch in path.stem if ch.isdigit())
+        return (int(digits) if digits else 0, path.stem)
+
+    xmls.sort(key=numeric_key)
+    synth_count = 0
+    for idx, xml_path in enumerate(xmls):
+        split = "val" if idx < val_count else "train"
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+        filename = (root.findtext("filename") or f"{xml_path.stem}.png").strip()
+        img_src = raw_dir / "images" / filename
+        if not img_src.is_file():
+            img_src = raw_dir / "images" / f"{xml_path.stem}.png"
+        if not img_src.is_file():
+            continue
+        size = root.find("size")
+        width = max(1.0, float(size.findtext("width") or 1))
+        height = max(1.0, float(size.findtext("height") or 1))
+        lines = []
+        has_no_mask = False
+        for obj in root.findall("object"):
+            name = (obj.findtext("name") or "").strip().lower()
+            # Improperly worn masks count as NO-Mask so chefs must cover nose & mouth.
+            cls_id = 0 if name == "with_mask" else 1
+            if cls_id == 1:
+                has_no_mask = True
+            box = obj.find("bndbox")
+            x1 = max(0.0, min(width, float(box.findtext("xmin") or 0)))
+            y1 = max(0.0, min(height, float(box.findtext("ymin") or 0)))
+            x2 = max(0.0, min(width, float(box.findtext("xmax") or 0)))
+            y2 = max(0.0, min(height, float(box.findtext("ymax") or 0)))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            cx = ((x1 + x2) / 2.0) / width
+            cy = ((y1 + y2) / 2.0) / height
+            bw = (x2 - x1) / width
+            bh = (y2 - y1) / height
+            lines.append(f"{cls_id} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
+        shutil.copy2(img_src, target / "images" / split / img_src.name)
+        (target / "labels" / split / f"{img_src.stem}.txt").write_text("\n".join(lines), encoding="utf-8")
+
+        # Synthesize kitchen-lighting augmented copies strictly from TRAIN NO-Mask images
+        # to counter the ~3.85:1 Mask vs NO-Mask imbalance without touching the held-out val split.
+        if synth_kitchen_aug and split == "train" and has_no_mask:
+            img = cv2.imread(str(img_src))
+            if img is not None:
+                aug = img.astype(np.float32)
+                if synth_count % 2 == 0:
+                    gain = np.array([0.88, 0.98, 1.12], dtype=np.float32) * random.uniform(0.82, 1.15)
+                else:
+                    gain = np.array([1.10, 1.02, 0.90], dtype=np.float32) * random.uniform(0.80, 1.12)
+                aug = np.clip(aug * gain + random.uniform(-12, 12), 0, 255).astype(np.uint8)
+                if random.random() < 0.5:
+                    aug = cv2.GaussianBlur(aug, (3, 3), 0.7)
+                aug = cv2.flip(aug, 1)
+                flipped = []
+                for ln in lines:
+                    c, cx_s, cy_s, bw_s, bh_s = ln.split()
+                    flipped.append(f"{c} {1.0 - float(cx_s):.6f} {cy_s} {bw_s} {bh_s}")
+                out_stem = f"{img_src.stem}_synth_kitchen"
+                cv2.imwrite(
+                    str(target / "images" / "train" / f"{out_stem}.jpg"),
+                    aug,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), 88],
+                )
+                (target / "labels" / "train" / f"{out_stem}.txt").write_text("\n".join(flipped), encoding="utf-8")
+                synth_count += 1
+
+    spec = {
+        "train": str((target / "images" / "train").resolve()),
+        "val": str((target / "images" / "val").resolve()),
+        "names": {0: "Mask", 1: "NO-Mask"},
+    }
+    yaml_path.write_text(yaml.safe_dump(spec, sort_keys=False), encoding="utf-8")
+    return yaml_path
 
 
 def find_data_yaml(folder):
@@ -293,8 +417,9 @@ def main():
     args = parse_args()
     from ultralytics import YOLO
 
-    if not BASE_WEIGHTS.is_file():
-        fail(f"Base weights missing: {BASE_WEIGHTS}")
+    base_weights = Path(args.base)
+    if not base_weights.is_file():
+        fail(f"Base weights missing: {base_weights}")
     device = pick_device(args.device)
     run_dir = Path(args.project) / args.name
     last = run_dir / "weights" / "last.pt"
@@ -306,6 +431,9 @@ def main():
         source_yaml = find_data_yaml(extract_zip(args.zip, DATASETS_DIR / Path(args.zip).stem))
     elif args.roboflow:
         source_yaml = find_data_yaml(download_roboflow(args.roboflow))
+    elif args.hf_face_mask:
+        source_yaml = download_hf_face_mask()
+        args.allow_partial = True
 
     if args.resume:
         if not last.is_file():
@@ -331,12 +459,11 @@ def main():
         data_yaml, names, mapping, counts = prepare_dataset(source_yaml, args.allow_partial)
         used = int(counts["train_images"] * args.fraction)
         print(
-            f"Training yolov8n for up to {args.epochs} epochs on ~{used} images, "
+            f"Training {base_weights.name} for up to {args.epochs} epochs on ~{used} images, "
             f"imgsz {args.imgsz}, batch {args.batch}, device {device}"
         )
         started = time.time()
-        # Loading yolov8n.pt only reads it; results go to the run folder.
-        YOLO(str(BASE_WEIGHTS)).train(
+        YOLO(str(base_weights)).train(
             data=str(data_yaml),
             epochs=args.epochs,
             imgsz=args.imgsz,
@@ -383,8 +510,8 @@ def main():
     report = {
         "trained_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "dataset": str(data_yaml),
-        "source": args.roboflow or args.zip or args.data or "resumed run",
-        "base_weights": BASE_WEIGHTS.name,
+        "source": args.roboflow or args.zip or args.data or ("hmnshudhmn24/face-mask-detection" if args.hf_face_mask else "resumed run"),
+        "base_weights": base_weights.name,
         "classes": [names[index] for index in sorted(names)],
         "sop_items": mapping,
         "train_images": counts["train_images"],
