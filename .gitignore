@@ -14,3 +14,4 @@ datasets/
 runs/
 models/.cache/
 *.pt
+!models/kitchen_sop_mask.pt
